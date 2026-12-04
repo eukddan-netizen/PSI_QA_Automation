@@ -35,9 +35,10 @@ def admin_page():
         admin.search_current_user_by_ip()
         yield admin
 
-        # Teardown: 기본 상태(OFF)로 안전 원복 후 브라우저 닫기
+        # Teardown: 인사 UI 출력을 변경한 모듈이라면 기본 상태(OFF)로 안전 원복 후 브라우저 닫기
         try:
-            admin.set_hr_ui_status(target_state="OFF")
+            if admin.hr_ui_modified:
+                admin.set_hr_ui_status(target_state="OFF")
         except Exception as e:
             print(f">>> Teardown 원복 중 예외: {e}")
         finally:

@@ -20,6 +20,7 @@ class AdminPcsafePage(AdminBasePage):
     def __init__(self, page: Page):
         super().__init__(page)
         self.target_ip: Optional[str] = None
+        self.hr_ui_modified: bool = False
 
     def goto_pcsafe(self) -> None:
         """PC보안점검 관리(/pcsafe) 페이지로 이동"""
@@ -48,18 +49,100 @@ class AdminPcsafePage(AdminBasePage):
         self.target_ip = matched_ip
         return matched_ip
 
-    def _get_col_index(self, header_keyword: str, default: int) -> int:
-        """사용자 테이블 헤더에서 지정 키워드를 포함하는 컬럼 인덱스 조회"""
+    @staticmethod
+    def _normalize_header_text(text: str) -> str:
+        """테이블 헤더 텍스트의 줄바꿈/중복 공백을 단일 공백으로 정규화"""
+        return re.sub(r"\s+", " ", (text or "")).strip()
+
+    def _get_table_headers(self) -> List[str]:
+        """현재 /pcsafe 사용자 테이블의 헤더 텍스트 목록 반환"""
         table = self.page.locator("table", has_text="접속/단말 IP").first
         headers = table.locator("thead th, thead td")
-        for idx in range(headers.count()):
-            if header_keyword in headers.nth(idx).inner_text():
+        return [self._normalize_header_text(headers.nth(idx).inner_text()) for idx in range(headers.count())]
+
+    def _find_col_index(self, header_keyword: str) -> Optional[int]:
+        """사용자 테이블 헤더에서 지정 키워드를 포함하는 컬럼 인덱스 조회 (없으면 None)"""
+        norm_kw = self._normalize_header_text(header_keyword)
+        headers = self._get_table_headers()
+        # 1차: 정확 일치 우선
+        for idx, h in enumerate(headers):
+            if h == norm_kw:
                 return idx
-        return default
+        # 2차: 부분 일치
+        for idx, h in enumerate(headers):
+            if norm_kw in h:
+                return idx
+        return None
+
+    def _get_col_index(self, header_keyword: str, default: Optional[int] = None) -> int:
+        """사용자 테이블 헤더에서 지정 키워드를 포함하는 컬럼 인덱스 조회"""
+        idx = self._find_col_index(header_keyword)
+        if idx is not None:
+            return idx
+        if default is not None:
+            return default
+        raise AssertionError(
+            f"/pcsafe 테이블에서 '{header_keyword}' 컬럼을 찾을 수 없습니다. "
+            f"(현재 표시된 헤더: {self._get_table_headers()})"
+        )
+
+    def ensure_column_visible(self, column_name: str, timeout: float = 5.0) -> int:
+        """
+        /pcsafe 사용자 테이블에 지정된 컬럼이 표시되어 있는지 확인하고,
+        '목록 설정'에서 숨겨져 있다면 자동으로 체크하여 표시한 뒤 해당 컬럼 인덱스를 반환합니다.
+        """
+        idx = self._find_col_index(column_name)
+        if idx is not None:
+            return idx
+
+        print(f">>> [관리자 웹] '{column_name}' 컬럼이 테이블에 미노출 상태 -> [목록 설정]에서 자동 활성화 시도...")
+        settings_btn = self.page.locator("button[title='목록 설정']").first
+        settings_btn.wait_for(state="visible", timeout=5000)
+        settings_btn.click()
+
+        popover = (
+            self.page.locator("div.fixed")
+            .filter(has_text="목록 설정")
+            .filter(has_text=column_name)
+            .last
+        )
+        popover.wait_for(state="visible", timeout=5000)
+
+        try:
+            target_label = popover.locator("label").filter(
+                has_text=re.compile(rf"^\s*{re.escape(column_name)}\s*$")
+            ).first
+            if target_label.count() == 0:
+                target_label = popover.locator("label", has_text=column_name).first
+            target_label.wait_for(state="visible", timeout=3000)
+            checkbox = target_label.locator("input[type='checkbox']").first
+            if not checkbox.is_checked():
+                checkbox.check()
+                print(f">>> [관리자 웹] [목록 설정] '{column_name}' 체크박스 활성화 완료")
+        finally:
+            close_btn = popover.locator("button[title='닫기']").first
+            if close_btn.count() > 0 and close_btn.is_visible():
+                close_btn.click()
+                try:
+                    popover.wait_for(state="hidden", timeout=3000)
+                except Exception:
+                    pass
+
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            idx = self._find_col_index(column_name)
+            if idx is not None:
+                return idx
+            self.page.wait_for_timeout(150)
+
+        raise AssertionError(
+            f"/pcsafe [목록 설정]에서 '{column_name}' 컬럼 활성화 후에도 헤더에 노출되지 않았습니다. "
+            f"(현재 표시된 헤더: {self._get_table_headers()})"
+        )
 
     def _get_hr_ui_col_index(self) -> int:
-        """사용자 테이블 헤더에서 '인사 UI 출력' 컬럼 인덱스 조회 (기본값 7)"""
-        return self._get_col_index("인사 UI 출력", default=7)
+        """사용자 테이블 헤더에서 '인사 UI 출력' 컬럼 인덱스 조회 (숨겨져 있으면 목록 설정에서 자동 표시)"""
+        return self.ensure_column_visible("인사 UI 출력")
 
     def _get_user_row(
         self,
@@ -104,13 +187,16 @@ class AdminPcsafePage(AdminBasePage):
         self.bring_to_front()
         target_label, row = self._get_user_row(user_ip=user_ip, username=username)
         col_idx = self._get_hr_ui_col_index()
-        current_state = row.locator("td").nth(col_idx).inner_text().strip()
+        hr_ui_td = row.locator("td").nth(col_idx)
+        current_state = hr_ui_td.inner_text().strip()
         print(f">>> [관리자 웹] '{target_label}' 사용자의 현재 인사 UI 출력 상태: {current_state} (목표: {target_state})")
+        self.hr_ui_modified = True
         if current_state == target_state:
             return current_state
 
-        hr_ui_td = row.locator("td").nth(col_idx)
-        slider = hr_ui_td.locator("span.slider")
+        slider = hr_ui_td.locator("span.slider").first
+        slider.wait_for(state="visible", timeout=5000)
+        slider.scroll_into_view_if_needed()
         print(f">>> [관리자 웹] '{target_label}'의 인사 UI 출력 스위치 클릭...")
         slider.click()
 
@@ -159,8 +245,7 @@ class AdminPcsafePage(AdminBasePage):
         }
         """
         target_ip, row = self._get_user_row(user_ip=user_ip)
-        table = self.page.locator("table", has_text="접속/단말 IP").first
-        headers = [th.inner_text().strip() for th in table.locator("thead th, thead td").all()]
+        headers = self._get_table_headers()
         cells = [td.inner_text().strip() for td in row.locator("td").all()]
 
         def get_val(header_kw: str) -> str:
@@ -190,7 +275,7 @@ class AdminPcsafePage(AdminBasePage):
         """
         self.bring_to_front()
         target_ip, row = self._get_user_row(user_ip=user_ip)
-        user_col_idx = self._get_col_index("사용자", default=9)
+        user_col_idx = self.ensure_column_visible("사용자")
         user_btn = row.locator("td").nth(user_col_idx).locator("button, a").first
         user_btn.wait_for(state="visible", timeout=5000)
         print(f">>> [관리자 웹] '{target_ip}' 행의 사용자명 버튼 클릭 -> 사용자 정보 모달 오픈...")
