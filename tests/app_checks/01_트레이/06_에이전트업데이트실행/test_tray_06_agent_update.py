@@ -28,6 +28,12 @@ def test_010_에이전트_업데이트_실행(admin_page, app_ctrl):
         "PowerShell을 '관리자 권한으로 실행(Run as Administrator)'해야 합니다."
     )
 
+    # 사전 조건 보장: 내PC보안점검(taKeeper.exe) 또는 인사 UI가 실행 중이면
+    # "내PC보안점검이 실행중입니다." 경고 팝업이 발생하므로 먼저 완전히 종료합니다.
+    app_ctrl.close_hr_ui()
+    app_ctrl.kill_existing(timeout=5.0)
+    time.sleep(0.5)
+
     exec_time = datetime.now().replace(microsecond=0)
     print(f"\n>>> [6_0001] 에이전트 업데이트 실행 시각: {exec_time.strftime('%Y-%m-%d %H:%M:%S')}")
 
