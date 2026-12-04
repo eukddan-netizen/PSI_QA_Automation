@@ -33,12 +33,15 @@ switch_to_user_desktop()
 
 import win32con
 import win32gui
+import win32process
 from pywinauto import Application, WindowSpecification
 
 
 class AppController:
     WINDOW_TITLE = "내PC보안점검"
     EXE_NAME = "taKeeper.exe"
+    # 닫기 버튼 숨김 / Alt+F4 차단 옵션이 켜진 인사 UI를 강제 종료할 때 허용되는 전용 팝업 프로세스
+    HR_UI_SAFE_KILL_EXES = {"tapopper.exe", "wznoticeview.exe", "tatoaster.exe"}
 
     # 트레이 우클릭 메뉴(#32768, 전체 높이 약 210px) 내 각 항목의 세로 상대 비율
     TRAY_MENU_RATIOS = {
@@ -582,67 +585,270 @@ class AppController:
             time.sleep(0.5)
         return None
 
+    @staticmethod
+    def _is_window_gone(hwnd: int) -> bool:
+        return not (hwnd and win32gui.IsWindow(hwnd) and win32gui.IsWindowVisible(hwnd))
+
     @classmethod
-    def close_hr_ui(cls) -> bool:
-        """
-        인사 UI 창('TA 공지', TopAegis.Popper.Window)이 열려 있는 경우
-        MSAA TitleBar 닫기 액션을 통해 안전하게 먼저 닫습니다.
-        """
-        import ctypes
-        import win32gui
+    def _wait_window_gone(cls, hwnd: int, timeout: float = 0.8) -> bool:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if cls._is_window_gone(hwnd):
+                return True
+            time.sleep(0.1)
+        return cls._is_window_gone(hwnd)
+
+    @staticmethod
+    def _find_hr_ui_windows() -> List[int]:
+        """현재 화면에 열려 있는 인사 UI('TA 공지', TopAegis.Popper.Window) 창 핸들 목록 반환"""
+        hwnds: List[int] = []
+
+        def cb(h, _):
+            if win32gui.IsWindow(h) and win32gui.IsWindowVisible(h):
+                try:
+                    cls_name = win32gui.GetClassName(h) or ""
+                    title = win32gui.GetWindowText(h) or ""
+                except Exception:
+                    return
+                if cls_name == "TopAegis.Popper.Window" or "TA 공지" in title:
+                    hwnds.append(h)
+
+        win32gui.EnumWindows(cb, None)
+        return hwnds
+
+    @staticmethod
+    def _get_process_info_by_hwnd(hwnd: int) -> Tuple[int, str]:
+        """창 핸들(HWND)의 소유 프로세스 (PID, 소문자 실행파일명) 반환"""
+        try:
+            _, pid = win32process.GetWindowThreadProcessId(hwnd)
+        except Exception:
+            return 0, ""
+        if not pid:
+            return 0, ""
+
+        # 1차: QueryFullProcessImageNameW (가장 빠르고 정확)
+        try:
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            kernel32 = ctypes.windll.kernel32
+            hproc = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if hproc:
+                try:
+                    buf = ctypes.create_unicode_buffer(520)
+                    size = wintypes.DWORD(len(buf))
+                    if kernel32.QueryFullProcessImageNameW(hproc, 0, buf, ctypes.byref(size)):
+                        return pid, os.path.basename(buf.value).lower()
+                finally:
+                    kernel32.CloseHandle(hproc)
+        except Exception:
+            pass
+
+        # 2차 폴백: tasklist
+        try:
+            res = subprocess.run(
+                ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                capture_output=True,
+                text=True,
+                encoding="cp949",
+                errors="replace",
+                timeout=3,
+            )
+            first_line = (res.stdout or "").strip().splitlines()[0]
+            if first_line.startswith('"'):
+                exe_name = first_line.split('","')[0].strip('"').lower()
+                return pid, exe_name
+        except Exception:
+            pass
+        return pid, ""
+
+    @staticmethod
+    def _has_titlebar_close_button(hwnd: int) -> bool:
+        """윈도우 스타일(WS_SYSMENU) 및 시스템 메뉴(SC_CLOSE) 기준으로 닫기 버튼 존재 여부 확인"""
+        try:
+            style = win32gui.GetWindowLong(hwnd, win32con.GWL_STYLE)
+            if not (style & win32con.WS_SYSMENU):
+                return False
+            hmenu = ctypes.windll.user32.GetSystemMenu(hwnd, False)
+            if hmenu:
+                state = ctypes.windll.user32.GetMenuState(hmenu, win32con.SC_CLOSE, win32con.MF_BYCOMMAND)
+                if state != 0xFFFFFFFF and (state & (win32con.MF_DISABLED | win32con.MF_GRAYED)):
+                    return False
+            return True
+        except Exception:
+            return False
+
+    @classmethod
+    def _try_close_hr_ui_via_titlebar(cls, popper_hwnd: int) -> bool:
+        """[1단계] 닫기 버튼이 존재하는 경우 UIA/MSAA 닫기 버튼으로 정상 종료 시도"""
+        has_close_btn = cls._has_titlebar_close_button(popper_hwnd)
+
+        # 1-1. UIA로 명시적 닫기 버튼('닫기'/'Close') 탐색 (닫기 버튼 숨김 옵션 시 미탐지 -> 안전 건너뜀)
+        try:
+            app = Application(backend="uia").connect(handle=popper_hwnd)
+            win = app.window(handle=popper_hwnd)
+            for b in win.descendants(control_type="Button"):
+                b_name = (b.element_info.name or "").strip().lower()
+                b_aid = (b.element_info.automation_id or "").strip().lower()
+                if b_name in ("닫기", "close") or b_aid == "close":
+                    try:
+                        b.invoke()
+                    except Exception:
+                        try:
+                            b.click_input()
+                        except Exception:
+                            continue
+                    if cls._wait_window_gone(popper_hwnd, timeout=0.7):
+                        print(">>> [AppController] 인사 UI 닫기 완료 (1단계: UIA 닫기 버튼)")
+                        return True
+                    break
+        except Exception:
+            pass
+
+        if not has_close_btn:
+            print(">>> [AppController] 인사 UI 타이틀바 닫기 버튼 없음 감지 -> 2단계(WM_CLOSE/Alt+F4)로 전환...")
+            return False
+
+        # 1-2. MSAA TitleBar 닫기(accDoDefaultAction(5)) 시도
         try:
             import comtypes.client
             comtypes.client.GetModule("oleacc.dll")
             from comtypes.gen.Accessibility import IAccessible
-        except Exception:
-            IAccessible = None
-
-        popper_hwnd = None
-        def cb(h, _):
-            nonlocal popper_hwnd
-            if win32gui.IsWindow(h) and win32gui.IsWindowVisible(h):
-                if win32gui.GetClassName(h) == "TopAegis.Popper.Window" or "TA 공지" in win32gui.GetWindowText(h):
-                    popper_hwnd = h
-        win32gui.EnumWindows(cb, None)
-
-        if not popper_hwnd:
-            return True
-
-        print(f">>> [AppController] 열려 있는 인사 UI(TA 공지, HWND={popper_hwnd}) 감지 -> 먼저 닫기 진행...")
-        closed = False
-        if IAccessible:
             pacc = ctypes.POINTER(IAccessible)()
             res = ctypes.windll.oleacc.AccessibleObjectFromWindow(
                 popper_hwnd, 0xFFFFFFFE, ctypes.byref(IAccessible._iid_), ctypes.byref(pacc)
             )
             if res == 0 and pacc:
-                try:
-                    pacc.accDoDefaultAction(5)
-                    time.sleep(0.5)
-                    closed = not win32gui.IsWindow(popper_hwnd)
-                except Exception as e:
-                    print(f">>> [AppController] 인사 UI MSAA 닫기 예외: {e}")
+                pacc.accDoDefaultAction(5)
+                if cls._wait_window_gone(popper_hwnd, timeout=0.7):
+                    print(">>> [AppController] 인사 UI 닫기 완료 (1단계: MSAA 타이틀바 닫기)")
+                    return True
+        except Exception as e:
+            print(f">>> [AppController] 인사 UI MSAA 닫기 예외: {e}")
 
-        if not closed and win32gui.IsWindow(popper_hwnd):
+        return cls._is_window_gone(popper_hwnd)
+
+    @classmethod
+    def _try_close_hr_ui_via_messages_and_alt_f4(cls, popper_hwnd: int) -> bool:
+        """[2단계] 닫기 버튼이 없거나 버튼 클릭이 무시된 경우 SC_CLOSE / WM_CLOSE / Alt+F4 시도"""
+        # 2-1. WM_SYSCOMMAND(SC_CLOSE) 및 WM_CLOSE 전송
+        for msg, wparam in ((win32con.WM_SYSCOMMAND, win32con.SC_CLOSE), (win32con.WM_CLOSE, 0)):
+            if cls._is_window_gone(popper_hwnd):
+                return True
             try:
-                rect = win32gui.GetWindowRect(popper_hwnd)
-                x = rect[2] - 25
-                y = rect[1] + 20
+                win32gui.PostMessage(popper_hwnd, msg, wparam, 0)
+            except Exception:
+                pass
+            if cls._wait_window_gone(popper_hwnd, timeout=0.6):
+                print(">>> [AppController] 인사 UI 닫기 완료 (2단계: WM_CLOSE/SC_CLOSE)")
+                return True
+
+        # 2-2. 포그라운드 활성화 후 Alt+F4 전송
+        if not cls._is_window_gone(popper_hwnd):
+            try:
+                bring_window_to_front(popper_hwnd)
+                time.sleep(0.1)
                 user32 = ctypes.windll.user32
-                user32.SetCursorPos(x, y)
-                time.sleep(0.05)
-                user32.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, x, y, 0, 0)
-                time.sleep(0.05)
-                user32.mouse_event(win32con.MOUSEEVENTF_LEFTUP, x, y, 0, 0)
-                time.sleep(0.5)
+                user32.keybd_event(win32con.VK_MENU, 0, 0, 0)
+                time.sleep(0.03)
+                user32.keybd_event(win32con.VK_F4, 0, 0, 0)
+                time.sleep(0.03)
+                user32.keybd_event(win32con.VK_F4, 0, win32con.KEYEVENTF_KEYUP, 0)
+                time.sleep(0.03)
+                user32.keybd_event(win32con.VK_MENU, 0, win32con.KEYEVENTF_KEYUP, 0)
+                if cls._wait_window_gone(popper_hwnd, timeout=0.7):
+                    print(">>> [AppController] 인사 UI 닫기 완료 (2단계: Alt+F4)")
+                    return True
+            except Exception as e:
+                print(f">>> [AppController] 인사 UI Alt+F4 전송 예외: {e}")
+
+        return cls._is_window_gone(popper_hwnd)
+
+    @classmethod
+    def _try_close_hr_ui_force_fallback(cls, popper_hwnd: int) -> bool:
+        """
+        [3단계] 닫기 버튼 숨김 + Alt+F4 차단 옵션 ON 등으로 일반 종료가 모두 막힌 경우:
+        1) 내부 확인/닫기 버튼 UIA 탐색 시도
+        2) 미종료 시 소유 프로세스가 전용 팝업 프로세스(taPopper.exe 등)인지 검증 후 해당 PID만 안전 종료
+        """
+        # 3-1. 내부 콘텐츠 버튼('확인', '오늘 하루 보지 않기', '닫기') 탐색
+        try:
+            app = Application(backend="uia").connect(handle=popper_hwnd)
+            win = app.window(handle=popper_hwnd)
+            for b in win.descendants(control_type="Button"):
+                b_name = (b.element_info.name or "").strip()
+                if any(kw in b_name for kw in ("확인", "오늘 하루", "보지 않기", "닫기")):
+                    try:
+                        b.invoke()
+                    except Exception:
+                        try:
+                            b.click_input()
+                        except Exception:
+                            continue
+                    if cls._wait_window_gone(popper_hwnd, timeout=0.7):
+                        print(f">>> [AppController] 인사 UI 닫기 완료 (3단계: 내부 버튼 '{b_name}')")
+                        return True
+                    break
+        except Exception:
+            pass
+
+        if cls._is_window_gone(popper_hwnd):
+            return True
+
+        # 3-2. Alt+F4 차단 옵션 활성화 상태: 전용 팝업 프로세스(taPopper.exe 등) PID 종료
+        pid, exe_name = cls._get_process_info_by_hwnd(popper_hwnd)
+        if pid and exe_name in cls.HR_UI_SAFE_KILL_EXES:
+            print(
+                f">>> [AppController] 인사 UI 닫기/Alt+F4 차단 감지 -> "
+                f"전용 팝업 프로세스({exe_name}, PID={pid}) 종료 진행..."
+            )
+            try:
+                subprocess.run(
+                    ["taskkill", "/f", "/pid", str(pid)],
+                    capture_output=True,
+                    timeout=5,
+                )
+            except Exception as e:
+                print(f">>> [AppController] 인사 UI 프로세스(PID={pid}) 종료 예외: {e}")
+            if cls._wait_window_gone(popper_hwnd, timeout=2.0):
+                print(f">>> [AppController] 인사 UI 닫기 완료 (3단계: {exe_name} PID={pid} 종료)")
+                return True
+        else:
+            print(
+                f">>> [AppController] 경고: 인사 UI 소유 프로세스({exe_name or 'unknown'}, PID={pid})는 "
+                "강제 종료 대상이 아니므로 창 숨김(SW_HIDE) 처리합니다."
+            )
+            try:
+                win32gui.ShowWindow(popper_hwnd, win32con.SW_HIDE)
             except Exception:
                 pass
 
-        time.sleep(0.5)
-        is_closed = not (win32gui.IsWindow(popper_hwnd) and win32gui.IsWindowVisible(popper_hwnd))
-        if is_closed:
-            print(">>> [AppController] 인사 UI 닫기 완료!")
-        return is_closed
+        return cls._is_window_gone(popper_hwnd)
+
+    @classmethod
+    def close_hr_ui(cls) -> bool:
+        """
+        인사 UI 창('TA 공지', TopAegis.Popper.Window)이 열려 있는 경우
+        세부 정책 옵션(닫기 버튼 숨김, Alt+F4 차단)의 모든 경우의 수를 고려해 단계적으로 닫습니다.
+        1단계: 타이틀바 닫기 버튼 존재 시 UIA/MSAA 닫기
+        2단계: 닫기 버튼 없거나 미종료 시 SC_CLOSE / WM_CLOSE / Alt+F4
+        3단계: Alt+F4 차단 등으로 모두 막힌 경우 내부 버튼 탐색 후 전용 팝업 프로세스(taPopper.exe 등) PID 종료
+        """
+        popper_hwnds = cls._find_hr_ui_windows()
+        if not popper_hwnds:
+            return True
+
+        all_closed = True
+        for popper_hwnd in popper_hwnds:
+            if cls._is_window_gone(popper_hwnd):
+                continue
+            print(f">>> [AppController] 열려 있는 인사 UI(TA 공지, HWND={popper_hwnd}) 감지 -> 단계별 닫기 진행...")
+            if cls._try_close_hr_ui_via_titlebar(popper_hwnd):
+                continue
+            if cls._try_close_hr_ui_via_messages_and_alt_f4(popper_hwnd):
+                continue
+            if not cls._try_close_hr_ui_force_fallback(popper_hwnd):
+                all_closed = False
+
+        return all_closed
 
     @classmethod
     def _wait_process_exited(cls, timeout: float = 4.0) -> bool:
