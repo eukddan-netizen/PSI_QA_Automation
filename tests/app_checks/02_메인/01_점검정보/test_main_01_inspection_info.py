@@ -58,15 +58,23 @@ def test_010_방패상태_점검이력없음_대기(pcsafe_manage_page, app_ctrl
     orig_2 = pcsafe_manage_page.get_item_score(ITEM_2_NO, ITEM_2_NAME)
     server_safety_score = pcsafe_manage_page.get_safety_score()
 
-    # 이미 (2, 0) 상태였다면 다른 값으로 한 번 적용해 정책 변경 이벤트가 반드시 발생하도록 보장
-    if (orig_1, orig_2) == (2, 0):
-        pcsafe_manage_page.set_item_score(ITEM_1_NO, 1, ITEM_1_NAME)
-        pcsafe_manage_page.set_item_score(ITEM_2_NO, 1, ITEM_2_NAME)
-        pcsafe_manage_page.save_and_apply_policy()
+    # 총점 100점 제약을 유지하면서 반드시 정책 변경이 발생하도록 두 항목의 점수를 조정
+    if orig_1 != orig_2:
+        new_1, new_2 = orig_2, orig_1
+    elif orig_2 > 0:
+        new_1, new_2 = orig_1 + 1, orig_2 - 1
+    else:
+        raise AssertionError(
+            f"1번/2번 항목 점수가 모두 0점이어서 총점 100점을 유지한 채 변경할 수 없습니다. "
+            f"(orig_1={orig_1}, orig_2={orig_2})"
+        )
 
     try:
-        pcsafe_manage_page.set_item_score(ITEM_1_NO, 2, ITEM_1_NAME)
-        pcsafe_manage_page.set_item_score(ITEM_2_NO, 0, ITEM_2_NAME)
+        pcsafe_manage_page.set_item_score(ITEM_1_NO, new_1, ITEM_1_NAME)
+        pcsafe_manage_page.set_item_score(ITEM_2_NO, new_2, ITEM_2_NAME)
+        assert pcsafe_manage_page.get_total_score() == 100, (
+            f"정책 항목 점수 합계가 100점이 아닙니다: {pcsafe_manage_page.get_total_score()}"
+        )
         pcsafe_manage_page.save_and_apply_policy()
 
         app_ctrl.launch(timeout=15)
@@ -86,12 +94,11 @@ def test_010_방패상태_점검이력없음_대기(pcsafe_manage_page, app_ctrl
         assert shield["state"] == "대기", f"대기 상태의 회색 방패가 아닙니다: {shield}"
     finally:
         app_ctrl.close()
-        if (orig_1, orig_2) != (2, 0):
-            pcsafe_manage_page.goto_pcsafe_manage()
-            pcsafe_manage_page.select_policy(POLICY_NAME)
-            pcsafe_manage_page.set_item_score(ITEM_1_NO, orig_1, ITEM_1_NAME)
-            pcsafe_manage_page.set_item_score(ITEM_2_NO, orig_2, ITEM_2_NAME)
-            pcsafe_manage_page.save_and_apply_policy()
+        pcsafe_manage_page.goto_pcsafe_manage()
+        pcsafe_manage_page.select_policy(POLICY_NAME)
+        pcsafe_manage_page.set_item_score(ITEM_1_NO, orig_1, ITEM_1_NAME)
+        pcsafe_manage_page.set_item_score(ITEM_2_NO, orig_2, ITEM_2_NAME)
+        pcsafe_manage_page.save_and_apply_policy()
 
 
 @pytest.mark.app_check

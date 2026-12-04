@@ -223,6 +223,10 @@ class AdminPcsafeManagePage(AdminBasePage):
         assert actual_score == score, f"안전 기준 점수 변경 실패: 기대={score}, 실제={actual!r}"
         print(f">>> [관리자 웹] 안전 기준 점수 변경 -> {score}점")
 
+    def get_total_score(self) -> int:
+        """현재 선택된 정책의 모든 점검 항목 점수 합계 반환"""
+        return sum(item["score"] for item in self.get_all_policy_items())
+
     def save_policy(self) -> None:
         """하단 '수정' 버튼 클릭 및 '정상 처리되었습니다.' 모달 확인"""
         self.bring_to_front()
@@ -232,7 +236,7 @@ class AdminPcsafeManagePage(AdminBasePage):
         edit_btn.click()
 
         modal_text = self._click_modal_button("확인", timeout=10.0)
-        assert "정상" in modal_text or "완료" in modal_text or "수정" in modal_text, (
+        assert ("정상" in modal_text or "완료" in modal_text) and "100점" not in modal_text, (
             f"정책 수정 후 예상하지 못한 모달 응답입니다: {modal_text!r}"
         )
         print(">>> [관리자 웹] 정책 수정 완료 확인!")
