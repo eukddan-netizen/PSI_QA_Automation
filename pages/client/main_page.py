@@ -134,9 +134,11 @@ class MainPage:
         self._click_element(start_btn, target_h)
         print(">>> [MainPage] '▶ 점검 시작' 클릭 메시지 전송 완료!")
 
-        # 클릭이 실제로 반응했는지 확인 ('점검'/'점검결과' 탭 전환 또는 버튼 상태 변화, 미반응 시 1회 재클릭)
+        # 클릭이 실제로 반응했는지 확인 ('점검'/'점검결과' 탭 전환, 윈도우 암호 모달, 또는 버튼 상태 변화, 미반응 시 1회 재클릭)
         confirm_deadline = time.time() + 2.5
         while time.time() < confirm_deadline:
+            if self.handle_windows_password_modal_if_present():
+                return True
             active = self.get_active_tab_name()
             if active in ("점검", "점검결과"):
                 return True
@@ -170,6 +172,11 @@ class MainPage:
         time.sleep(0.08)
         win32gui.PostMessage(hwnd, win32con.WM_LBUTTONUP, 0, lParam)
 
+    def handle_windows_password_modal_if_present(self, password: Optional[str] = None) -> bool:
+        """'윈도우 로그인 암호를 입력해 주세요' 모달이 노출된 경우 암호 입력 후 확인 처리"""
+        from pages.client.modals.windows_password_modal import handle_windows_password_modal_if_present
+        return handle_windows_password_modal_if_present(self._get_target_hwnd(), password=password)
+
     def wait_for_inspection_done(self, timeout: int = 25):
         """점검이 실제로 완료되어 '점검결과' 탭(또는 완료 팝업)에 도달할 때까지 대기"""
         effective_timeout = max(float(timeout), 25.0)
@@ -190,6 +197,7 @@ class MainPage:
         reached_result = False
 
         while time.time() - start < timeout:
+            self.handle_windows_password_modal_if_present()
             active = self.get_active_tab_name()
             if active and (not tabs_seen or tabs_seen[-1] != active):
                 tabs_seen.append(active)

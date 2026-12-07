@@ -110,6 +110,7 @@ class InspectionPage(MainPage):
         reached_result_tab = False
 
         while time.time() - start < timeout:
+            self.handle_windows_password_modal_if_present()
             active = self.get_active_tab_name()
             if active == "점검결과":
                 reached_result_tab = True

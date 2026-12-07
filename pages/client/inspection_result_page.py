@@ -492,9 +492,12 @@ class InspectionResultPage:
         if not clicked:
             raise RuntimeError("점검결과 화면에서 '재점검' 버튼을 찾을 수 없습니다.")
 
+        from pages.client.modals.windows_password_modal import handle_windows_password_modal_if_present
+
         deadline = time.time() + timeout
         saw_inspection = False
         while time.time() < deadline:
+            handle_windows_password_modal_if_present(self._get_target_window())
             active = self.get_active_tab_name()
             if active == "점검":
                 saw_inspection = True
