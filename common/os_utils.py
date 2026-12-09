@@ -274,40 +274,88 @@ def get_current_machine_ips(target_host: str = "192.168.4.151", target_port: int
     return ordered_ips
 
 
-def get_antivirus_products() -> List[str]:
+def _is_security_product_installed(item: Dict[str, Any]) -> bool:
     """
-    Windows SecurityCenter2(AntivirusProduct)에서 등록된 바이러스 백신 제품명 목록을 반환합니다.
-    (활성화된 백신이 있으면 우선 정렬)
+    SecurityCenter2 항목의 실행 파일 경로(pathToSignedProductExe / pathToSignedReportingExe)가
+    실제 디스크에 존재하는지 확인하여 삭제 후 남은 잔존(stale) 항목을 걸러냅니다.
     """
+    import os
+
+    raw_paths = [
+        (item.get("pathToSignedProductExe") or "").strip().strip('"'),
+        (item.get("pathToSignedReportingExe") or "").strip().strip('"'),
+    ]
+    file_paths: List[str] = []
+    for raw in raw_paths:
+        if not raw or "://" in raw:
+            continue
+        expanded = os.path.expandvars(raw)
+        if ".exe " in expanded.lower():
+            idx = expanded.lower().find(".exe ")
+            expanded = expanded[: idx + 4]
+        file_paths.append(expanded)
+
+    if not file_paths:
+        return True
+
+    for path in file_paths:
+        if os.path.isfile(path):
+            return True
+    return False
+
+
+def query_security_center_products(
+    class_name: str,
+    verify_installed: bool = True,
+) -> List[Dict[str, str]]:
+    """
+    Windows SecurityCenter2(AntivirusProduct / FirewallProduct)에서 등록된 제품 목록과 ON/OFF 상태를 조회합니다.
+    verify_installed=True이면 실행 파일의 실제 디스크 존재 여부를 확인해 삭제된 잔존 항목을 제외합니다.
+    """
+    import json
+
     ps_cmd = (
-        "Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntivirusProduct "
-        "| Select-Object displayName, productState | ConvertTo-Json -Compress"
+        f"Get-CimInstance -Namespace root/SecurityCenter2 -ClassName {class_name} "
+        "| Select-Object displayName, productState, pathToSignedProductExe, pathToSignedReportingExe "
+        "| ConvertTo-Json -Compress"
     )
     try:
         res = subprocess.run(
             ["powershell", "-NoProfile", "-Command", ps_cmd],
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=10,
         )
         if res.returncode != 0 or not res.stdout.strip():
             return []
-        import json
+
         data = json.loads(res.stdout.strip())
         if isinstance(data, dict):
             data = [data]
-        active = []
-        inactive = []
+
+        products: List[Dict[str, str]] = []
         for item in data:
             name = (item.get("displayName") or "").strip()
             state = int(item.get("productState") or 0)
             if not name:
                 continue
-            # Windows SecurityCenter2 productState: bit 0x1000 indicates enabled
-            if state & 0x1000:
-                active.append(name)
-            else:
-                inactive.append(name)
-        return active + [n for n in inactive if n not in active]
+            if verify_installed and not _is_security_product_installed(item):
+                continue
+            products.append({
+                "name": name,
+                "state": "ON" if (state & 0x1000) else "OFF",
+            })
+        return products
     except Exception:
         return []
+
+
+def get_antivirus_products() -> List[str]:
+    """
+    Windows SecurityCenter2(AntivirusProduct)에서 실제 설치된 바이러스 백신 제품명 목록을 반환합니다.
+    (활성화된 백신이 있으면 우선 정렬)
+    """
+    products = query_security_center_products("AntivirusProduct", verify_installed=True)
+    active = [p["name"] for p in products if p["state"] == "ON"]
+    inactive = [p["name"] for p in products if p["state"] != "ON"]
+    return active + [n for n in inactive if n not in active]

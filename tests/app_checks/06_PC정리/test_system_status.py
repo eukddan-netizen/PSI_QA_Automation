@@ -15,7 +15,7 @@ import pytest
 import win32gui
 from pywinauto import Application
 
-from common.os_utils import require_admin, run_cmd
+from common.os_utils import query_security_center_products, require_admin, run_cmd
 from core.app_controller import AppController
 from pages.client.clean_page import CleanPage
 
@@ -76,36 +76,9 @@ def _get_winver_info() -> Dict[str, str]:
 def _query_security_center(class_name: str) -> List[Dict[str, str]]:
     """
     root/SecurityCenter2에서 AntivirusProduct 또는 FirewallProduct 목록을 조회합니다.
-    productState의 0x1000 비트로 ON/OFF를 판별합니다.
+    productState의 0x1000 비트로 ON/OFF를 판별하며, 실행 파일이 실제로 존재하는 제품만 반환합니다.
     """
-    ps_cmd = (
-        f"Get-CimInstance -Namespace root/SecurityCenter2 -ClassName {class_name} "
-        "| Select-Object displayName, productState | ConvertTo-Json -Compress"
-    )
-    res = subprocess.run(
-        ["powershell", "-NoProfile", "-Command", ps_cmd],
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
-    if res.returncode != 0 or not res.stdout.strip():
-        return []
-
-    data = json.loads(res.stdout.strip())
-    if isinstance(data, dict):
-        data = [data]
-
-    products: List[Dict[str, str]] = []
-    for item in data:
-        name = (item.get("displayName") or "").strip()
-        state = int(item.get("productState") or 0)
-        if not name:
-            continue
-        products.append({
-            "name": name,
-            "state": "ON" if (state & 0x1000) else "OFF",
-        })
-    return products
+    return query_security_center_products(class_name, verify_installed=True)
 
 
 def _get_defender_realtime_status() -> Dict[str, Optional[bool]]:
