@@ -518,6 +518,67 @@ function CaseAccordion({
   )
 }
 
+type LogCategory = 'error' | 'warn' | 'verify' | 'action' | 'common'
+
+function classifyLogCategory(line: LogLine): LogCategory {
+  const text = (line.text || '').trim()
+
+  if (
+    line.level === 'error' ||
+    line.stream === 'stderr' ||
+    /(AssertionError|Traceback|TimeoutError|\[오류\]|\[실패\]|\bFAIL\b)/.test(text)
+  ) {
+    return 'error'
+  }
+
+  if (
+    line.level === 'warn' ||
+    /(\[경고\]|\[참고\]|\[사용자 입력 필요\]|\bWARN\b|\bSKIP\b)/.test(text)
+  ) {
+    return 'warn'
+  }
+
+  // 공통 절차 로그 (로그인, 페이지 이동, 트레이 탐색, 화면 전환, 앱 종료/재실행, 백업/원복 등)
+  if (
+    /^(>>>\s*)?\[(트레이 탐색|MainPage|AppController|Chrome|정책 동기화|V3 정리|알약 정리|마법사|제어판 제거)\]/.test(text) ||
+    /^(>>>\s*)?\[성공\]\s*사용자의 실제 모니터/.test(text) ||
+    /^(>>>\s*)?\[관리자 웹\]\s*(https?:\/\/|아이디\(|\[로그인\]|원래 지정 백신 백업|지정 백신 원복 시작|세션 만료|로그인 리다이렉트|.*재이동)/.test(text)
+  ) {
+    return 'common'
+  }
+
+  // 테스트 핵심 결과·검증·배점·사전 OS 상태 로그
+  if (
+    /\[Check\d+\s*결과\]/.test(text) ||
+    /\[진단결과 검증\]/.test(text) ||
+    /\[검증/.test(text) ||
+    /\[\d+_\d+\]/.test(text) ||
+    /사전 OS 백신 상태/.test(text) ||
+    /(진단결과=|기대=|실제=|배점:|항목 배점|검증 완료|\bPASS\b|통과)/.test(text)
+  ) {
+    return 'verify'
+  }
+
+  // 그 외 정책 변경·백신 등록/삭제·실시간 감시 토글·조치 등 테스트 주요 동작
+  if (
+    /^(>>>\s*)?\[/.test(text) ||
+    line.level === 'step' ||
+    line.level === 'success'
+  ) {
+    return 'action'
+  }
+
+  return 'common'
+}
+
+const LOG_CATEGORY_COLOR: Record<LogCategory, { color: string; dimmed?: boolean }> = {
+  verify: { color: 'var(--status-pass)' },
+  action: { color: 'var(--accent-primary)' },
+  common: { color: 'var(--text-muted)', dimmed: true },
+  warn: { color: 'var(--status-warn)' },
+  error: { color: 'var(--status-fail)' },
+}
+
 function LogConsole({
   logs,
   isRunning = false,
@@ -528,6 +589,7 @@ function LogConsole({
   maxHeight?: string
 }) {
   const bottomRef = useRef<HTMLDivElement | null>(null)
+  const [keyOnly, setKeyOnly] = useState(false)
 
   useEffect(() => {
     if (isRunning) {
@@ -550,42 +612,104 @@ function LogConsole({
     )
   }
 
+  const classified = logs.map((line, idx) => ({
+    line,
+    idx,
+    category: classifyLogCategory(line),
+  }))
+  const isKeyItem = (cat: LogCategory) => cat === 'verify' || cat === 'warn' || cat === 'error'
+  const keyCount = classified.filter((item) => isKeyItem(item.category)).length
+  const visibleLogs = keyOnly ? classified.filter((item) => isKeyItem(item.category)) : classified
+
   return (
     <div
-      className="font-mono-code overflow-y-auto rounded border p-2.5 text-[11.5px] leading-[1.55]"
+      className="overflow-hidden rounded border"
       style={{
-        maxHeight,
         backgroundColor: 'var(--bg-terminal)',
         borderColor: 'var(--border-subtle)',
       }}
     >
-      {logs.map((line, idx) => {
-        const lineColor =
-          line.level === 'error'
-            ? 'var(--status-fail)'
-            : line.level === 'success'
-              ? 'var(--status-pass)'
-              : line.level === 'warn'
-                ? 'var(--status-warn)'
-                : line.level === 'step'
-                  ? 'var(--accent-primary)'
-                  : 'var(--text-primary)'
+      {/* 로그 탭 & 색상 범례 */}
+      <div
+        className="flex flex-wrap items-center justify-between gap-2 border-b px-2.5 py-1.5 text-[11px]"
+        style={{
+          backgroundColor: 'var(--bg-subtle)',
+          borderColor: 'var(--border-row)',
+        }}
+      >
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => setKeyOnly(false)}
+            className="rounded px-2 py-0.5 font-medium transition-colors cursor-pointer"
+            style={{
+              backgroundColor: !keyOnly ? 'var(--accent-bg)' : 'transparent',
+              color: !keyOnly ? 'var(--accent-primary)' : 'var(--text-secondary)',
+            }}
+          >
+            전체 ({logs.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setKeyOnly(true)}
+            className="rounded px-2 py-0.5 font-medium transition-colors cursor-pointer"
+            style={{
+              backgroundColor: keyOnly ? 'var(--status-pass-bg)' : 'transparent',
+              color: keyOnly ? 'var(--status-pass)' : 'var(--text-secondary)',
+            }}
+          >
+            핵심만 보기 ({keyCount})
+          </button>
+        </div>
 
-        return (
-          <div key={`${line.seq}-${idx}`} className="flex items-start gap-2.5 hover:bg-black/5 dark:hover:bg-white/5 px-1 rounded">
-            <span className="w-7 shrink-0 select-none text-right text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
-              {idx + 1}
-            </span>
-            <span className="shrink-0 select-none text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
-              {line.timestamp.slice(11, 19)}
-            </span>
-            <span className="whitespace-pre-wrap break-all" style={{ color: lineColor }}>
-              {line.text}
-            </span>
+        <div className="flex items-center gap-3 text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
+          <span className="inline-flex items-center gap-1">
+            <span className="h-2 w-2 rounded-full" style={{ backgroundColor: 'var(--status-pass)' }} />
+            핵심
+          </span>
+          <span className="inline-flex items-center gap-1">
+            <span className="h-2 w-2 rounded-full" style={{ backgroundColor: 'var(--accent-primary)' }} />
+            주요 동작
+          </span>
+          <span className="inline-flex items-center gap-1">
+            <span className="h-2 w-2 rounded-full opacity-60" style={{ backgroundColor: 'var(--text-muted)' }} />
+            공통
+          </span>
+        </div>
+      </div>
+
+      <div
+        className="font-mono-code overflow-y-auto p-2.5 text-[11.5px] leading-[1.55]"
+        style={{ maxHeight }}
+      >
+        {visibleLogs.length === 0 ? (
+          <div className="px-1 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+            표시할 핵심 로그가 없습니다.
           </div>
-        )
-      })}
-      <div ref={bottomRef} />
+        ) : (
+          visibleLogs.map(({ line, idx, category }) => {
+            const styleMeta = LOG_CATEGORY_COLOR[category]
+            return (
+              <div
+                key={`${line.seq}-${idx}`}
+                className="flex items-start gap-2.5 hover:bg-black/5 dark:hover:bg-white/5 px-1 rounded"
+                style={{ opacity: styleMeta.dimmed ? 0.65 : 1 }}
+              >
+                <span className="w-7 shrink-0 select-none text-right text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
+                  {idx + 1}
+                </span>
+                <span className="shrink-0 select-none text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
+                  {line.timestamp.slice(11, 19)}
+                </span>
+                <span className="whitespace-pre-wrap break-all" style={{ color: styleMeta.color }}>
+                  {line.text}
+                </span>
+              </div>
+            )
+          })
+        )}
+        <div ref={bottomRef} />
+      </div>
     </div>
   )
 }
