@@ -1423,6 +1423,33 @@ def set_alyac_realtime(enabled: bool, timeout: float = 25.0) -> None:
             # ON=초록(10, 200, 97), OFF=회색(190, 199, 209)
             return px[1] > 140 and px[0] < 100
 
+        def _handle_stop_confirm_modal(click_confirm: bool) -> bool:
+            """알약 '실시간 감시 중지 확인' 모달이 떠 있으면 확인(좌측) 또는 취소(우측) 클릭"""
+            popup_hwnd = ctypes.windll.user32.GetLastActivePopup(win.handle)
+            if not popup_hwnd or popup_hwnd == win.handle:
+                return False
+            try:
+                pw = Application(backend="uia").connect(handle=popup_hwnd).window(handle=popup_hwnd)
+                action_btns = []
+                for d in pw.descendants(control_type="Button"):
+                    r = d.rectangle()
+                    if r.width() >= 45 and r.height() >= 25:
+                        action_btns.append((r.left, d))
+                action_btns.sort(key=lambda x: x[0])
+                if action_btns:
+                    target_b = action_btns[0][1] if click_confirm else action_btns[-1][1]
+                    label = "확인" if click_confirm else "취소"
+                    print(f">>> [{ALYAC_NAME}] 실시간 감시 중지 확인 모달 감지 -> '{label}' 버튼 클릭")
+                    win32gui.PostMessage(target_b.handle, win32con.BM_CLICK, 0, 0)
+                    time.sleep(0.6)
+                    return True
+            except Exception:
+                pass
+            return False
+
+        # 이전에 열려 있던 잔여 확인 모달이 있으면 먼저 취소로 닫고 시작
+        _handle_stop_confirm_modal(click_confirm=False)
+
         for attempt in range(2):
             if find_av_state(ALYAC_NAME) == expected_str:
                 return
@@ -1430,12 +1457,30 @@ def set_alyac_realtime(enabled: bool, timeout: float = 25.0) -> None:
             time.sleep(0.3)
             pill_on = _is_pill_on()
             if pill_on == enabled:
-                # UI는 이미 목표 상태 -> SecurityCenter2 동기화만 추가 대기
+                # UI는 이미 목표 상태인데 SecurityCenter2만 아직 동기화 안 된 경우:
+                # 절대 토글을 반대로 누르지 않고, 먼저 동기화 대기 후 여전히 불일치면 OFF->ON 리셋
                 try:
-                    wait_for_av_state(ALYAC_NAME, expected_str, timeout=6.0)
+                    wait_for_av_state(ALYAC_NAME, expected_str, timeout=8.0)
                     return
                 except TimeoutError:
-                    pass
+                    if enabled:
+                        print(f">>> [{ALYAC_NAME}] UI=ON이나 WSC=OFF 불일치 -> OFF 후 재활성화(리셋) 시도")
+                        t_off = threading.Thread(
+                            target=lambda: win32gui.SendMessage(rt_btn.handle, win32con.BM_CLICK, 0, 0),
+                            daemon=True,
+                        )
+                        t_off.start()
+                        reset_end = time.time() + 6.0
+                        while time.time() < reset_end:
+                            if _handle_stop_confirm_modal(click_confirm=True):
+                                break
+                            time.sleep(0.25)
+                        time.sleep(1.5)
+                        pill_on = _is_pill_on()
+
+            if pill_on == enabled:
+                continue
+
             print(f">>> [{ALYAC_NAME}] 실시간 감시 토글 -> {expected_str} (BM_CLICK, pill_on={pill_on}, 시도 {attempt + 1})")
             click_thread = threading.Thread(
                 target=lambda: win32gui.SendMessage(rt_btn.handle, win32con.BM_CLICK, 0, 0),
@@ -1443,32 +1488,13 @@ def set_alyac_realtime(enabled: bool, timeout: float = 25.0) -> None:
             )
             click_thread.start()
 
-            clicked_confirm_hwnds = set()
             sub_deadline = time.time() + (timeout / 2.0 if attempt == 0 else timeout)
             while time.time() < sub_deadline:
                 if find_av_state(ALYAC_NAME) == expected_str:
                     print(f">>> [{ALYAC_NAME}] 실시간 감시 {expected_str} 반영 확인 완료")
                     return
-
                 if not enabled:
-                    popup_hwnd = ctypes.windll.user32.GetLastActivePopup(win.handle)
-                    if popup_hwnd and popup_hwnd != win.handle and popup_hwnd not in clicked_confirm_hwnds:
-                        try:
-                            pw = Application(backend="uia").connect(handle=popup_hwnd).window(handle=popup_hwnd)
-                            action_btns = []
-                            for d in pw.descendants(control_type="Button"):
-                                r = d.rectangle()
-                                if r.width() >= 45 and r.height() >= 25:
-                                    action_btns.append((r.left, d))
-                            action_btns.sort(key=lambda x: x[0])
-                            if action_btns:
-                                confirm_btn = action_btns[0][1]
-                                print(f">>> [{ALYAC_NAME}] 실시간 감시 중지 확인 모달 감지 -> '확인' 버튼 클릭")
-                                win32gui.PostMessage(confirm_btn.handle, win32con.BM_CLICK, 0, 0)
-                                clicked_confirm_hwnds.add(popup_hwnd)
-                                time.sleep(0.6)
-                        except Exception:
-                            pass
+                    _handle_stop_confirm_modal(click_confirm=True)
                 time.sleep(0.35)
 
         wait_for_av_state(ALYAC_NAME, expected_str, timeout=5.0)
