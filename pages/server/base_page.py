@@ -167,6 +167,79 @@ class AdminBasePage:
         self.wait_for_loading_clear(timeout=10.0)
         self.dismiss_browser_popups(timeout=1.5)
 
+    def ensure_authenticated_page(
+        self,
+        target_url: str,
+        ready_locator: Locator,
+        timeout: float = 15.0,
+        max_relogins: int = 2,
+    ) -> None:
+        """
+        지정된 관리자 웹 SPA 페이지로 이동하고, 목표 요소(ready_locator)가 표시될 때까지 대기합니다.
+        - SPA 비동기 인증 체크로 인해 goto 직후 뒤늦게 로그인 화면(input[type='password'])이나
+          세션 만료 알림 모달로 전환되는 경우에도 폴링 루프 내에서 즉시 감지하여 자동 재로그인 후 재이동합니다.
+        """
+        self.bring_to_front()
+        url_path = target_url.replace(self.BASE_URL, "")
+        if url_path not in (self.page.url or ""):
+            print(f">>> [관리자 웹] {target_url} 이동 중...")
+            self.page.goto(target_url, timeout=15000)
+
+        relogin_count = 0
+        auth_modal_keywords = ("세션", "만료", "로그인", "인증", "권한")
+        deadline = time.time() + timeout
+
+        while time.time() < deadline:
+            # 1) 목표 페이지 준비 완료 확인
+            try:
+                if ready_locator.is_visible():
+                    return
+            except Exception:
+                pass
+
+            # 2) 세션 만료/인증 필요 알림 모달이 뜬 경우 '확인' 클릭
+            try:
+                found_modal = self._find_visible_modal_and_button("확인")
+                if found_modal is not None:
+                    _, _, modal_text = found_modal
+                    if any(k in modal_text for k in auth_modal_keywords):
+                        print(f">>> [관리자 웹] 세션/인증 알림 모달 감지 -> 확인 클릭: {modal_text!r}")
+                        self._click_modal_button("확인", timeout=3.0)
+                        continue
+            except Exception:
+                pass
+
+            # 3) 로그인 화면(input[type='password']) 비동기 리다이렉트 감지 시 자동 재로그인 후 재이동
+            try:
+                pw_loc = self.page.locator("input[type='password']").first
+                if pw_loc.count() > 0 and pw_loc.is_visible():
+                    if relogin_count >= max_relogins:
+                        break
+                    relogin_count += 1
+                    print(
+                        f">>> [관리자 웹] 세션 만료/로그인 화면 감지 (url={self.page.url}) "
+                        f"-> 자동 재로그인 후 재이동 ({relogin_count}/{max_relogins})"
+                    )
+                    self.login()
+                    print(f">>> [관리자 웹] {target_url} 재이동 중...")
+                    self.page.goto(target_url, timeout=15000)
+                    deadline = time.time() + timeout
+                    continue
+            except Exception:
+                pass
+
+            self.page.wait_for_timeout(200)
+
+        try:
+            body_preview = (self.page.locator("body").inner_text() or "").strip().replace("\n", " | ")[:200]
+        except Exception:
+            body_preview = ""
+        raise TimeoutError(
+            f"관리자 웹({target_url}) 페이지 준비 대기 시간 초과({timeout}s). "
+            f"현재 URL={self.page.url!r}, 오버레이={self._describe_visible_overlays()}, "
+            f"화면요약={body_preview!r}"
+        )
+
     def bring_to_front(self) -> None:
         """관리자 웹 브라우저 창 및 탭을 최상단으로 활성화 (사용자 개인 브라우저는 건드리지 않음)"""
         title_hint = ""

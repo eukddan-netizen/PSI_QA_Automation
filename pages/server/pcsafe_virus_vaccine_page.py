@@ -24,32 +24,11 @@ class AdminPcsafeVirusVaccinePage(AdminBasePage):
 
     def goto_virus_vaccine(self) -> None:
         """바이러스 백신 관리(/pcsafeVirusVaccine) 페이지로 이동 및 로딩 대기 (세션 만료 시 자동 재로그인)"""
-        self.bring_to_front()
-        # 장시간 테스트 중 관리자 웹 세션이 만료되어 로그인 화면으로 튕긴 경우 자동 재로그인
-        if self.page.locator("input[type='password']").count() > 0:
-            try:
-                if self.page.locator("input[type='password']").first.is_visible():
-                    print(">>> [관리자 웹] 세션 만료 감지 -> 자동 재로그인 수행")
-                    self.login()
-            except Exception:
-                pass
-
-        if "/pcsafeVirusVaccine" not in self.page.url:
-            print(f">>> [관리자 웹] {self.VIRUS_VACCINE_URL} 이동 중...")
-            self.page.goto(self.VIRUS_VACCINE_URL, timeout=15000)
-
-        # 이동 직후 로그인 화면으로 리다이렉트된 경우도 처리
-        if self.page.locator("input[type='password']").count() > 0:
-            try:
-                if self.page.locator("input[type='password']").first.is_visible():
-                    print(">>> [관리자 웹] 로그인 리다이렉트 감지 -> 자동 재로그인 후 재이동")
-                    self.login()
-                    self.page.goto(self.VIRUS_VACCINE_URL, timeout=15000)
-            except Exception:
-                pass
-
-        self.page.get_by_role("button", name="등록", exact=True).first.wait_for(
-            state="visible", timeout=10000
+        register_btn = self.page.get_by_role("button", name="등록", exact=True).first
+        self.ensure_authenticated_page(
+            target_url=self.VIRUS_VACCINE_URL,
+            ready_locator=register_btn,
+            timeout=15.0,
         )
         self.page.locator("table").first.wait_for(state="visible", timeout=10000)
         self.page.locator("text=/Total\\s+\\d+/").first.wait_for(state="visible", timeout=10000)

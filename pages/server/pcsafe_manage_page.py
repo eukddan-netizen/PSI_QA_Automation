@@ -22,12 +22,12 @@ class AdminPcsafeManagePage(AdminBasePage):
         super().__init__(page)
 
     def goto_pcsafe_manage(self) -> None:
-        """보안점검 항목 관리(/pcsafeManage) 페이지로 이동"""
-        self.bring_to_front()
-        if "/pcsafeManage" not in self.page.url:
-            print(f">>> [관리자 웹] {self.PCSAFE_MANAGE_URL} 이동 중...")
-            self.page.goto(self.PCSAFE_MANAGE_URL, timeout=15000)
-        self.page.locator("select").first.wait_for(state="visible", timeout=10000)
+        """보안점검 항목 관리(/pcsafeManage) 페이지로 이동 (세션 만료 시 자동 재로그인)"""
+        self.ensure_authenticated_page(
+            target_url=self.PCSAFE_MANAGE_URL,
+            ready_locator=self.page.locator("select").first,
+            timeout=15.0,
+        )
         self.page.locator("table tbody tr").first.wait_for(state="visible", timeout=10000)
         self.wait_for_loading_clear(timeout=10.0)
 
