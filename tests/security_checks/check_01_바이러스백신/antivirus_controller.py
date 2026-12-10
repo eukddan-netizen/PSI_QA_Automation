@@ -1011,6 +1011,7 @@ def uninstall_alyac(timeout: float = 240.0) -> None:
             timeout=timeout,
         )
     else:
+        captcha_notified = False
         deadline = time.time() + timeout
         while time.time() < deadline:
             if not is_alyac_installed():
@@ -1020,6 +1021,25 @@ def uninstall_alyac(timeout: float = 240.0) -> None:
                     title = (win.window_text() or "").strip()
                     if not any(k in title for k in ("알약", "ALYac", "제거", "삭제")):
                         continue
+
+                    win_texts = [
+                        (t.element_info.name or "").strip()
+                        for t in win.descendants(control_type="Text")
+                        if t.element_info.name
+                    ]
+                    # 보안 문자(CAPTCHA) 화면 감지 시 사용자 입력 대기 (빈 상태로 확인 클릭 방지)
+                    if "알약 제거하기" in title or any("보안 문자" in t for t in win_texts):
+                        if not captcha_notified:
+                            print(
+                                "\n>>> [사용자 입력 필요] '알약 제거하기' 창에 보안 문자를 입력하고 "
+                                "[확인] 버튼을 눌러주세요! (입력 완료까지 대기 중...)\n"
+                            )
+                            captcha_notified = True
+                        continue
+
+                    if any("취소" in t for t in win_texts):
+                        continue
+
                     for btn in win.descendants(control_type="Button"):
                         if _is_system_titlebar_button(btn):
                             continue
