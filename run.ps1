@@ -21,7 +21,8 @@ if (-not (Test-Path $VenvPytest)) {
 if ([string]::IsNullOrWhiteSpace($Target)) {
     Write-Host "[사용법]" -ForegroundColor Cyan
     Write-Host "  [보안점검 53개 항목]" -ForegroundColor Yellow
-    Write-Host "    .\run <점검번호>     예: .\run 7, .\run 14, .\run 45"
+    Write-Host "    .\run <점검번호>     예: .\run 1, .\run 7, .\run 14, .\run 45"
+    Write-Host "    .\run 1 [그룹]       1번 백신 점검 세부 그룹 실행 (.\run 1 list 로 그룹 확인)"
     Write-Host "    .\run <시작-끝>      예: .\run 2-14 (2번부터 14번까지 연속 실행)"
     Write-Host "    .\run <번호,번호..>  예: .\run 2,7,14 (특정 번호들 골라서 연속 실행)"
     Write-Host "    .\run pilot          시범 구현 점검(7, 14, 45번) 일괄 실행"
@@ -240,6 +241,35 @@ if ($Target -match "^\d+(,\d+)+$") {
 
 if ($Target -match "^\d+$") {
     $Num = [int]$Target
+    if ($Num -eq 1 -and -not [string]::IsNullOrWhiteSpace($SubTarget)) {
+        if ($SubTarget -eq "list") {
+            Write-Host "[1번 점검(바이러스 백신) 세부 그룹 목록]" -ForegroundColor Cyan
+            Write-Host "  1 / defender (디펜더) : Windows Defender 단독 테스트 (28_0001~28_0004)"
+            Write-Host "  2 / server   (서버)   : 서버 백신 정책 등록·삭제 및 점수 연동 (28_0027~28_0029)"
+            Write-Host "  3 / alyac    (알약)   : 알약 단독 + 분기①/② + 정책 우회 방지 (28_0009~28_0015, 28_0024~28_0025)"
+            Write-Host "  4 / multi    (복수)   : 복수 백신(V3+알약) + 복수 지정 OR 조건 (28_0016~28_0021, 28_0026)"
+            Write-Host "  5 / v3       (V3)     : AhnLab V3 Lite 단독 + V3 단일 지정 (28_0005~28_0008, 28_0022~28_0023)"
+            Write-Host "  예시: .\run 1 defender  /  .\run 1 server  /  .\run 1 alyac  /  .\run 1 multi  /  .\run 1 v3" -ForegroundColor Yellow
+            exit 0
+        }
+        $Check01GroupMap = @{
+            "1" = "check01_defender"; "defender" = "check01_defender"; "디펜더" = "check01_defender"
+            "2" = "check01_server";   "server"   = "check01_server";   "서버"   = "check01_server"
+            "3" = "check01_alyac";    "alyac"    = "check01_alyac";    "알약"   = "check01_alyac"
+            "4" = "check01_multi";    "multi"    = "check01_multi";    "복수"   = "check01_multi"
+            "5" = "check01_v3";       "v3"       = "check01_v3"
+        }
+        $Key = $SubTarget.ToLower()
+        if ($Check01GroupMap.ContainsKey($Key)) {
+            $GroupMarker = $Check01GroupMap[$Key]
+            Write-Host "[실행] 1번 점검 세부 그룹 '$SubTarget' ($GroupMarker) 실행 중..." -ForegroundColor Green
+            & $VenvPytest -m $GroupMarker -s
+            exit $LASTEXITCODE
+        }
+        Write-Host "[실행] 1번 점검 필터 실행 (check01 / -k $SubTarget)..." -ForegroundColor Green
+        & $VenvPytest -m check01 -k $SubTarget -s
+        exit $LASTEXITCODE
+    }
     $Marker = "check{0:D2}" -f $Num
     Write-Host "[실행] $($Num)번 점검($Marker) 테스트 실행 중..." -ForegroundColor Green
     & $VenvPytest -m $Marker -s
