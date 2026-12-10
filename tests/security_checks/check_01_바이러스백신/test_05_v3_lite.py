@@ -89,7 +89,7 @@ def test_020_서버_V3_단일지정_온오프_검증(server_session, psi_client)
 @pytest.mark.check01_v3
 @pytest.mark.tier_b
 def test_030_서버_알약_단일지정_V3_차단검증(server_session, psi_client):
-    """[28_0024 대칭 보완] 서버 '알약' 단일 지정, PC V3 ON(알약 미설치) -> 취약 및 지정 백신 안내 문구 확인"""
+    """[28_0030] 서버 '알약' 단일 지정, PC V3 ON(알약 미설치) -> 취약 및 지정 백신 안내 문구 확인"""
     prepare_suite(need_v3=True, need_alyac=False, suite_label="그룹 5 (서버 알약 필터링)")
     set_v3_realtime(True)
     set_server_vaccines_and_sync(server_session, psi_client, [ALYAC_NAME])
