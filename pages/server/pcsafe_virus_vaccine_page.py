@@ -89,8 +89,6 @@ class AdminPcsafeVirusVaccinePage(AdminBasePage):
                 return []
             if total is not None and total > 0 and len(names) >= total:
                 return list(names)
-            if total == 0 and len(names) == 0:
-                return []
             self.page.wait_for_timeout(200)
         return list(state.get("names") or [])
 
