@@ -655,7 +655,7 @@ def _drive_wizard_until_exit(
     raise TimeoutError(f"설치/제거 마법사 완료 대기 시간 초과: keywords={window_keywords}")
 
 
-def install_v3(timeout: float = 240.0) -> None:
+def install_v3(timeout: float = 360.0) -> None:
     """
     AhnLab V3 Lite 가시(GUI) 설치 (이미 설치되어 있으면 스킵).
     - 타사 백신 충돌 경고 팝업('확인'), 약관/ASD 동의, 설치, 쇼핑 바로가기 체크 해제 후 완료 처리
@@ -1027,6 +1027,17 @@ def uninstall_alyac(timeout: float = 240.0) -> None:
                         for t in win.descendants(control_type="Text")
                         if t.element_info.name
                     ]
+                    # '지금 재시작 하시겠습니까?' 팝업이면 반드시 '취소' 클릭 (재부팅 방지!)
+                    if any("재시작" in t for t in win_texts):
+                        for btn in win.descendants(control_type="Button"):
+                            bname = (btn.element_info.name or "").strip()
+                            if bname in ("취소", "아니요", "아니오", "아니요(N)"):
+                                print(f">>> [알약 제거] 재시작 확인 팝업 -> '{bname}' 클릭")
+                                _click_uia_control(btn)
+                                time.sleep(0.5)
+                                break
+                        continue
+
                     # 보안 문자(CAPTCHA) 화면 감지 시 사용자 입력 대기 (빈 상태로 확인 클릭 방지)
                     if "알약 제거하기" in title or any("보안 문자" in t for t in win_texts):
                         if not captcha_notified:
@@ -1057,6 +1068,36 @@ def uninstall_alyac(timeout: float = 240.0) -> None:
                     continue
             time.sleep(1.0)
     wait_for_av_state(ALYAC_NAME, None, timeout=60.0)
+    # 제거 완료 후 뜨는 '알약 제거하기 (지금 재시작 하시겠습니까?)' 모달은 owner-drawn(name='')이므로
+    # 하단 우측 '취소' 버튼(약 72x39)을 BM_CLICK으로 눌러 재부팅 방지 및 창 정리
+    import win32con
+    import win32gui
+
+    reboot_deadline = time.time() + 10.0
+    while time.time() < reboot_deadline:
+        found_modal = False
+        for win in Desktop(backend="uia").windows():
+            try:
+                title = (win.window_text() or "").strip()
+                if "알약" in title and "제거" in title:
+                    found_modal = True
+                    action_btns = []
+                    for b in win.descendants(control_type="Button"):
+                        r = b.rectangle()
+                        if r.width() >= 45 and r.height() >= 25:
+                            action_btns.append((r.left, b))
+                    action_btns.sort(key=lambda x: x[0])
+                    if len(action_btns) >= 2:
+                        cancel_btn = action_btns[-1][1]
+                        print(">>> [알약 제거 완료] '지금 재시작 하시겠습니까?' -> 우측 '취소' 클릭")
+                        win32gui.PostMessage(cancel_btn.handle, win32con.BM_CLICK, 0, 0)
+                        time.sleep(0.6)
+                        break
+            except Exception:
+                continue
+        if not found_modal:
+            break
+        time.sleep(0.5)
     print(">>> [알약] 제거 완료")
 
 
@@ -1217,70 +1258,83 @@ def set_v3_realtime(enabled: bool, timeout: float = 25.0) -> None:
     bring_window_to_front(win.handle)
     time.sleep(0.5)
 
-    # '보안 상태 설정' 패널이 아직 안 열려 있으면 클릭
-    target_btn_name = "실시간 검사 사용 안 함" if enabled else "실시간 검사 사용"
-    has_rt_btn = any(
-        (b.element_info.name or "").strip() in ("실시간 검사 사용", "실시간 검사 사용 안 함")
-        for b in win.descendants(control_type="Button")
-    )
-    if not has_rt_btn:
+    try:
+        # '보안 상태 설정' 패널이 아직 안 열려 있으면 클릭하고 버튼이 나타날 때까지 대기
+        target_btn_name = "실시간 검사 사용 안 함" if enabled else "실시간 검사 사용"
+        has_rt_btn = any(
+            (b.element_info.name or "").strip() in ("실시간 검사 사용", "실시간 검사 사용 안 함")
+            for b in win.descendants(control_type="Button")
+        )
+        if not has_rt_btn:
+            for b in win.descendants(control_type="Button"):
+                if (b.element_info.name or "").strip() == "보안 상태 설정":
+                    _click_uia_control(b)
+                    break
+            panel_deadline = time.time() + 6.0
+            while time.time() < panel_deadline:
+                if any(
+                    (b.element_info.name or "").strip() in ("실시간 검사 사용", "실시간 검사 사용 안 함")
+                    for b in win.descendants(control_type="Button")
+                ):
+                    break
+                time.sleep(0.25)
+
         for b in win.descendants(control_type="Button"):
-            if (b.element_info.name or "").strip() == "보안 상태 설정":
-                _click_uia_control(b)
-                time.sleep(1.0)
+            if (b.element_info.name or "").strip() == target_btn_name:
+                print(f">>> [{V3_NAME}] '{target_btn_name}' 클릭 -> {expected_str}")
+                try:
+                    b.click_input()
+                except Exception:
+                    _click_uia_control(b)
                 break
 
-    for b in win.descendants(control_type="Button"):
-        if (b.element_info.name or "").strip() == target_btn_name:
-            print(f">>> [{V3_NAME}] '{target_btn_name}' 클릭 -> {expected_str}")
-            try:
-                b.click_input()
-            except Exception:
-                _click_uia_control(b)
-            break
+        # V3 실시간 검사 OFF 시 뜨는 확인 팝업('그래도 끝내시겠습니까?' -> '예(Y)') 자동 클릭
+        import ctypes
+        from pywinauto import Application
 
-    # V3 실시간 검사 OFF 시 뜨는 확인 팝업('그래도 끝내시겠습니까?' -> '예(Y)') 자동 클릭
-    import ctypes
-    from pywinauto import Application
-
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if find_av_state(V3_NAME) == expected_str:
-            print(f">>> [{V3_NAME}] 실시간 검사 {expected_str} 반영 확인 완료")
-            dismiss_v3_popups_and_browser()
-            return
-        if not enabled:
-            candidates = []
-            try:
-                ph = ctypes.windll.user32.GetLastActivePopup(win.handle)
-                if ph and ph != win.handle:
-                    candidates.append(Application(backend="uia").connect(handle=ph).window(handle=ph))
-            except Exception:
-                pass
-            for w in Desktop(backend="uia").windows():
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if find_av_state(V3_NAME) == expected_str:
+                print(f">>> [{V3_NAME}] 실시간 검사 {expected_str} 반영 확인 완료")
+                return
+            if not enabled:
+                candidates = []
                 try:
-                    t = (w.window_text() or "").strip()
-                    if t == "AhnLab V3 Lite":
-                        r = w.rectangle()
-                        if not (r.width() >= 700 and r.height() >= 550):
-                            candidates.append(w)
+                    ph = ctypes.windll.user32.GetLastActivePopup(win.handle)
+                    if ph and ph != win.handle:
+                        candidates.append(Application(backend="uia").connect(handle=ph).window(handle=ph))
                 except Exception:
-                    continue
-            for w in candidates:
-                try:
-                    for btn in w.descendants(control_type="Button"):
-                        bn = (btn.element_info.name or "").strip()
-                        if bn in ("예(Y)", "예", "확인") and btn.is_enabled():
-                            print(f">>> [{V3_NAME}] 실시간 검사 종료 확인 팝업 -> '{bn}' 클릭")
-                            _click_uia_control(btn)
-                            time.sleep(0.8)
-                            break
-                except Exception:
-                    continue
-        time.sleep(0.35)
+                    pass
+                for w in Desktop(backend="uia").windows():
+                    try:
+                        t = (w.window_text() or "").strip()
+                        if t == "AhnLab V3 Lite":
+                            r = w.rectangle()
+                            if not (r.width() >= 700 and r.height() >= 550):
+                                candidates.append(w)
+                    except Exception:
+                        continue
+                for w in candidates:
+                    try:
+                        for btn in w.descendants(control_type="Button"):
+                            bn = (btn.element_info.name or "").strip()
+                            if bn in ("예(Y)", "예", "확인") and btn.is_enabled():
+                                print(f">>> [{V3_NAME}] 실시간 검사 종료 확인 팝업 -> '{bn}' 클릭")
+                                _click_uia_control(btn)
+                                time.sleep(0.8)
+                                break
+                    except Exception:
+                        continue
+            time.sleep(0.35)
 
-    wait_for_av_state(V3_NAME, expected_str, timeout=5.0)
-    dismiss_v3_popups_and_browser()
+        wait_for_av_state(V3_NAME, expected_str, timeout=5.0)
+    finally:
+        # 테스트 조작이 끝난 V3 창과 부가 팝업을 반드시 닫아 다음 테스트 화면을 가리지 않도록 정리
+        try:
+            win.close()
+        except Exception:
+            pass
+        dismiss_v3_popups_and_browser()
 
 
 def set_alyac_realtime(enabled: bool, timeout: float = 25.0) -> None:
@@ -1419,9 +1473,8 @@ def set_alyac_realtime(enabled: bool, timeout: float = 25.0) -> None:
 
         wait_for_av_state(ALYAC_NAME, expected_str, timeout=5.0)
     finally:
-        # 트레이 아이콘 유지를 위해 프로세스를 terminate하지 않고 창만 닫음(트레이 최소화)
-        if opened_by_us:
-            try:
-                win.close()
-            except Exception:
-                pass
+        # 트레이 아이콘은 유지하면서 조작이 끝난 알약 메인 창은 항상 닫아 화면 정리
+        try:
+            win.close()
+        except Exception:
+            pass
