@@ -491,11 +491,16 @@ def _dismiss_cancel_confirm_dialog_if_present() -> bool:
 
 def dismiss_v3_popups_and_browser() -> int:
     """
-    V3 Lite 설치·실행·제거 중 수시로 뜨는 부가 창들을 자동으로 정리합니다:
+    V3 Lite / 알약 설치·실행·제거 중 수시로 뜨는 부가 창들을 자동으로 정리합니다:
     1) 'V3 365 클리닉' 웹사이트가 열린 브라우저 창 닫기
-    2) 가운데 '알림' 팝업: '쇼핑 즐겨찾기 설정' 체크박스 해제 후 X(닫기) 클릭
+    2) 'popup - AhnLab V3 Lite'('알림'): '쇼핑 즐겨찾기 설정'(APP_CHECKBOX2) 체크 해제(toggle=0 검증) 후 'APP_BUTTON_CLOSE'(X) 클릭
     3) 우측 하단 '스마트 검사 사용 안내' 등 알림 팝업: '지금 다시 시작' 대신 '닫기' 클릭
+    4) '알약 제거하기' 재시작 확인 모달(Edit 없음 + 버튼 2개): 우측 '취소' 버튼 BM_CLICK
     """
+    import win32con
+    import win32gui
+    from core.desktop_utils import bring_window_to_front
+
     closed_count = 0
     for win in Desktop(backend="uia").windows():
         try:
@@ -510,7 +515,25 @@ def dismiss_v3_popups_and_browser() -> int:
                 closed_count += 1
                 continue
 
-            # 2) V3 부가 알림/팝업 창 처리 (메인 창 width>=700 및 설치/제거 마법사 제외)
+            # 2) '알약 제거하기' 재시작 확인 모달 (보안 문자 Edit 입력창이 없고 하단 버튼 2개일 때 우측 '취소' 클릭)
+            if title == "알약 제거하기":
+                has_edit = len(list(win.descendants(control_type="Edit"))) > 0
+                if not has_edit:
+                    action_btns = []
+                    for b in win.descendants(control_type="Button"):
+                        r = b.rectangle()
+                        if r.width() >= 45 and r.height() >= 25:
+                            action_btns.append((r.left, b))
+                    action_btns.sort(key=lambda x: x[0])
+                    if len(action_btns) >= 2:
+                        cancel_btn = action_btns[-1][1]
+                        print(">>> [알약 정리] '알약 제거하기' 재시작 모달 -> 우측 '취소' 클릭")
+                        win32gui.PostMessage(cancel_btn.handle, win32con.BM_CLICK, 0, 0)
+                        time.sleep(0.5)
+                        closed_count += 1
+                continue
+
+            # 3) V3 부가 알림/팝업 창 처리 (메인 창 width>=700 및 설치/제거 마법사 제외)
             if "AhnLab V3 Lite" in title or title == "알림":
                 if "설치" in title or "제거" in title:
                     continue
@@ -519,38 +542,42 @@ def dismiss_v3_popups_and_browser() -> int:
                 if is_main_v3:
                     continue
 
-                # 쇼핑 즐겨찾기 / 바로가기 체크박스가 있으면 반드시 체크 해제
+                bring_window_to_front(win.handle)
+                time.sleep(0.3)
+
+                # 쇼핑 즐겨찾기 설정(APP_CHECKBOX2) 등 체크박스가 있으면 click_input()으로 확실히 해제
                 has_shopping_cb = False
                 for cb in win.descendants(control_type="CheckBox"):
                     cb_name = (cb.element_info.name or "").strip()
-                    if any(k in cb_name for k in ("쇼핑", "즐겨찾기", "바로가기")):
+                    cb_aid = (cb.element_info.automation_id or "").strip()
+                    if cb_aid == "APP_CHECKBOX2" or any(k in cb_name for k in ("쇼핑", "즐겨찾기", "바로가기")):
                         has_shopping_cb = True
                         try:
                             if cb.get_toggle_state() == 1:
-                                print(f">>> [V3 정리] 체크박스 해제: {cb_name!r}")
-                                cb.toggle()
-                                time.sleep(0.2)
+                                print(f">>> [V3 정리] 체크박스 해제: {cb_name!r} (aid={cb_aid!r})")
+                                cb.click_input()
+                                time.sleep(0.35)
+                                if cb.get_toggle_state() == 1:
+                                    cb.toggle()
+                                    time.sleep(0.25)
                         except Exception:
                             pass
 
-                # '알림' 팝업(쇼핑 즐겨찾기 설정)은 X 닫기 우선, '스마트 검사 사용 안내' 등은 '닫기' 버튼 클릭
+                # 'APP_BUTTON_CLOSE'(X) 또는 '닫기' 버튼을 click_input()으로 확실히 클릭
                 clicked_close = False
-                if has_shopping_cb:
-                    try:
-                        print(f">>> [V3 정리] 쇼핑 즐겨찾기 해제 후 팝업 X 닫기: {title!r}")
-                        win.close()
-                        clicked_close = True
-                    except Exception:
-                        pass
-
-                if not clicked_close:
-                    for btn in win.descendants(control_type="Button"):
-                        bname = (btn.element_info.name or "").strip()
-                        if bname == "닫기" and btn.is_enabled():
-                            print(f">>> [V3 정리] 팝업 '{title}' -> '닫기' 클릭")
+                for btn in win.descendants(control_type="Button"):
+                    bname = (btn.element_info.name or "").strip()
+                    baid = (btn.element_info.automation_id or "").strip()
+                    if baid == "APP_BUTTON_CLOSE" or (bname == "닫기" and btn.is_enabled()):
+                        print(f">>> [V3 정리] 팝업 '{title}' -> '{bname or baid}' 클릭")
+                        try:
+                            btn.click_input()
+                        except Exception:
                             _click_uia_control(btn)
-                            clicked_close = True
-                            break
+                        time.sleep(0.4)
+                        clicked_close = True
+                        break
+
                 if not clicked_close:
                     try:
                         win.close()
