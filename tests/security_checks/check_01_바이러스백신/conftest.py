@@ -26,6 +26,7 @@ from tests.security_checks.check_01_바이러스백신.antivirus_controller impo
     close_windows_security_windows,
     ensure_installed_suite,
     find_av_state,
+    get_antivirus_state_map,
     is_alyac_installed,
     is_v3_installed,
     set_defender_realtime,
@@ -251,6 +252,7 @@ def assert_detail_contains(detail_text: str, *expected_snippets: str) -> None:
         assert snippet in detail_text, (
             f"진단결과 상세 문구에 기대 문자열({snippet!r})이 없습니다.\n실제 문구: {detail_text!r}"
         )
+    print(f">>> [진단결과 검증] 상세보기 키워드 포함 확인: {expected_snippets}")
 
 
 def click_check01_remediate_button(result_page: InspectionResultPage) -> None:
@@ -310,15 +312,15 @@ def prepare_suite(need_v3: bool, need_alyac: bool, suite_label: str) -> None:
     require_admin(f"{suite_label} 실행에는 Windows 관리자 권한이 필요합니다.")
     has_v3 = is_v3_installed()
     has_alyac = is_alyac_installed()
-    if has_v3 == need_v3 and has_alyac == need_alyac:
-        return
-    if not AUTO_INSTALL:
-        pytest.skip(
-            f"[{suite_label}] 현재 PC 백신 상태(V3={has_v3}, 알약={has_alyac})가 "
-            f"요구 상태(V3={need_v3}, 알약={need_alyac})와 다릅니다. "
-            "자동 설치/제거를 사용하려면 PSI_AV_AUTO_INSTALL=1로 실행하세요."
-        )
-    ensure_installed_suite(need_v3=need_v3, need_alyac=need_alyac)
+    if has_v3 != need_v3 or has_alyac != need_alyac:
+        if not AUTO_INSTALL:
+            pytest.skip(
+                f"[{suite_label}] 현재 PC 백신 상태(V3={has_v3}, 알약={has_alyac})가 "
+                f"요구 상태(V3={need_v3}, 알약={need_alyac})와 다릅니다. "
+                "자동 설치/제거를 사용하려면 PSI_AV_AUTO_INSTALL=1로 실행하세요."
+            )
+        ensure_installed_suite(need_v3=need_v3, need_alyac=need_alyac)
+    print(f">>> [{suite_label}] 사전 OS 백신 상태(SecurityCenter2): {get_antivirus_state_map()}")
 
 
 def try_set_defender(enabled: bool, state_guard=None) -> None:
