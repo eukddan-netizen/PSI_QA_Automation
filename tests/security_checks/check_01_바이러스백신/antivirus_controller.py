@@ -668,16 +668,32 @@ def install_v3(timeout: float = 360.0) -> None:
     if not V3_INSTALLER.exists():
         raise FileNotFoundError(f"V3 설치 파일이 없습니다: {V3_INSTALLER}")
 
+    # 알약 실시간 감시가 ON인 상태로 V3를 설치하면 실시간 파일 스캔으로 설치가 6분 이상 지연되므로 일시 OFF 후 설치
+    alyac_was_on = is_alyac_installed() and find_av_state(ALYAC_NAME) == "ON"
+    if alyac_was_on:
+        print(">>> [V3] 알약 실시간 감시 충돌/지연 방지를 위해 설치 중 알약 실시간 감시 일시 OFF")
+        try:
+            set_alyac_realtime(False)
+        except Exception as exc:
+            print(f">>> [경고] V3 설치 전 알약 일시 OFF 실패(계속 진행): {exc}")
+
     print(f">>> [V3] 가시(GUI) 설치 시작: {V3_INSTALLER}")
     proc = subprocess.Popen([str(V3_INSTALLER)])
-    _drive_wizard_until_exit(
-        proc=proc,
-        window_keywords=("AhnLab V3 Lite 설치", "V3 Lite", "AhnLab"),
-        advance_buttons=("확인", "예(Y)", "다음", "동의", "설치"),
-        finish_buttons=("마침", "완료"),
-        timeout=timeout,
-        cleanup_v3_popups=True,
-    )
+    try:
+        _drive_wizard_until_exit(
+            proc=proc,
+            window_keywords=("AhnLab V3 Lite 설치", "V3 Lite", "AhnLab"),
+            advance_buttons=("확인", "예(Y)", "다음", "동의", "설치"),
+            finish_buttons=("마침", "완료"),
+            timeout=timeout,
+            cleanup_v3_popups=True,
+        )
+    finally:
+        if alyac_was_on:
+            try:
+                set_alyac_realtime(True)
+            except Exception as exc:
+                print(f">>> [경고] V3 설치 후 알약 실시간 감시 복원 실패: {exc}")
 
     # 설치 직후 뜨는 우측 하단 알림 / 쇼핑 즐겨찾기 팝업 / V3 365 클리닉 웹사이트 창 정리
     cleanup_end = time.time() + 12.0
