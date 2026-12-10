@@ -1,0 +1,1407 @@
+"""
+보안점검 1번(바이러스 백신 설치 및 실행 여부 점검) 전용 OS / 백신 / Windows 보안 UI 제어기
+
+지원 기능:
+- SecurityCenter2(AntivirusProduct) 실시간 상태 조회 및 Polling 대기
+- Windows Defender 실시간 보호 ON/OFF 제어 (PowerShell 우선 + Windows 보안 UIA 폴백)
+- AhnLab V3 Lite / 알약(ALYac) 설치 여부 탐지, 설치/제거(ensure_installed_suite), 실시간 감시 ON/OFF 제어
+- PSI 앱 '조치' 클릭 후 출력되는 'Windows 보안 > 홈' 및 '바이러스 및 위협 방지' UIA 검증
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+from pywinauto import Desktop
+
+from common.os_utils import query_security_center_products
+
+INSTALLER_DIR = Path(r"C:\Automation_related_files\virus_vaccine")
+V3_INSTALLER = INSTALLER_DIR / "V3_Lite_Setup.exe"
+ALYAC_INSTALLER = INSTALLER_DIR / "ALYac30 (1).exe"
+
+DEFENDER_NAME = "Windows Defender"
+V3_NAME = "AhnLab V3 Lite"
+ALYAC_NAME = "알약"
+
+
+class DefenderTamperProtectedError(RuntimeError):
+    """Windows Defender 변조 보호(Tamper Protection) 활성화로 자동 전환이 차단된 경우"""
+
+
+class AntivirusControlError(RuntimeError):
+    """백신 설치/제거 또는 실시간 감시 제어 실패"""
+
+
+def get_antivirus_state_map(verify_installed: bool = True) -> Dict[str, str]:
+    """SecurityCenter2 AntivirusProduct에서 {제품명: 'ON'/'OFF'} 딕셔너리 반환"""
+    products = query_security_center_products(
+        "AntivirusProduct", verify_installed=verify_installed
+    )
+    return {p["name"]: p["state"] for p in products}
+
+
+def find_av_state(name_keyword: str, state_map: Optional[Dict[str, str]] = None) -> Optional[str]:
+    """제품명 부분 문자열(대소문자 무시)로 현재 ON/OFF 상태 조회 (미설치 시 None)"""
+    smap = state_map if state_map is not None else get_antivirus_state_map()
+    kw = name_keyword.lower()
+    for name, state in smap.items():
+        if kw in name.lower():
+            return state
+    return None
+
+
+def wait_for_av_state(
+    name_keyword: str,
+    expected_state: Optional[str],
+    timeout: float = 20.0,
+    interval: float = 0.5,
+) -> Dict[str, str]:
+    """
+    SecurityCenter2(AntivirusProduct)에서 특정 백신이 기대 상태('ON', 'OFF', 또는 None=미설치)가
+    될 때까지 폴링 대기합니다.
+    """
+    deadline = time.time() + timeout
+    last_map: Dict[str, str] = {}
+    while time.time() < deadline:
+        last_map = get_antivirus_state_map(verify_installed=True)
+        cur = find_av_state(name_keyword, last_map)
+        if cur == expected_state:
+            return last_map
+        time.sleep(interval)
+    raise TimeoutError(
+        f"SecurityCenter2 백신 상태 대기 시간 초과: target={name_keyword!r}, "
+        f"expected={expected_state!r}, actual_map={last_map}"
+    )
+
+
+def get_defender_mp_status() -> Dict[str, Optional[bool]]:
+    """Get-MpComputerStatus로 Windows Defender 실시간 보호 및 변조 보호 상태 조회"""
+    ps_cmd = (
+        "Get-MpComputerStatus "
+        "| Select-Object AntivirusEnabled, RealTimeProtectionEnabled, IsTamperProtected "
+        "| ConvertTo-Json -Compress"
+    )
+    res = subprocess.run(
+        ["powershell", "-NoProfile", "-Command", ps_cmd],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    if res.returncode != 0 or not res.stdout.strip():
+        return {"enabled": None, "realtime": None, "tamper": None}
+    data = json.loads(res.stdout.strip())
+    return {
+        "enabled": data.get("AntivirusEnabled"),
+        "realtime": data.get("RealTimeProtectionEnabled"),
+        "tamper": data.get("IsTamperProtected"),
+    }
+
+
+def _find_uninstall_entry(keywords: Tuple[str, ...]) -> Optional[Dict[str, str]]:
+    """Windows 레지스트리 Uninstall 키에서 지정 키워드와 일치하는 프로그램 정보 조회"""
+    pattern = "|".join(keywords)
+    ps_cmd = (
+        "Get-ItemProperty "
+        "HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*, "
+        "HKLM:\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\* "
+        "-ErrorAction SilentlyContinue "
+        f"| Where-Object {{ $_.DisplayName -match '{pattern}' }} "
+        "| Select-Object DisplayName, UninstallString, QuietUninstallString "
+        "| ConvertTo-Json -Compress"
+    )
+    res = subprocess.run(
+        ["powershell", "-NoProfile", "-Command", ps_cmd],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    if res.returncode != 0 or not res.stdout.strip():
+        return None
+    data = json.loads(res.stdout.strip())
+    if isinstance(data, list):
+        return data[0] if data else None
+    return data if isinstance(data, dict) else None
+
+
+def is_v3_installed() -> bool:
+    """AhnLab V3 Lite 설치 여부 확인"""
+    if find_av_state("V3") is not None:
+        return True
+    return _find_uninstall_entry(("AhnLab V3 Lite", "V3 Lite")) is not None
+
+
+def is_alyac_installed() -> bool:
+    """알약(ALYac) 설치 여부 확인"""
+    if find_av_state("알약") is not None or find_av_state("ALYac") is not None:
+        return True
+    return _find_uninstall_entry(("알약", "ALYac")) is not None
+
+
+# ---------------------------------------------------------------------------
+# Windows 보안 (SecHealthUI) 창 제어 유틸
+# ---------------------------------------------------------------------------
+
+def find_windows_security_window(timeout: float = 10.0):
+    """열려 있는 'Windows 보안' UIA 윈도우 탐색 및 대기"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        for win in Desktop(backend="uia").windows():
+            try:
+                title = (win.window_text() or "").strip()
+                if "Windows 보안" in title or "Windows Security" in title:
+                    return win
+            except Exception:
+                continue
+        time.sleep(0.25)
+    return None
+
+
+def close_windows_security_windows() -> None:
+    """열려 있는 'Windows 보안' 창을 모두 닫음"""
+    for win in Desktop(backend="uia").windows():
+        try:
+            title = (win.window_text() or "").strip()
+            if "Windows 보안" in title or "Windows Security" in title:
+                win.close()
+        except Exception:
+            pass
+
+
+def _click_uia_control(ctrl) -> None:
+    """UIA 컨트롤 클릭 (invoke -> select -> click_input 순으로 시도)"""
+    try:
+        ctrl.invoke()
+        return
+    except Exception:
+        pass
+    try:
+        ctrl.select()
+        return
+    except Exception:
+        pass
+    ctrl.click_input()
+
+
+def set_defender_realtime(enabled: bool, timeout: float = 15.0) -> None:
+    """
+    Windows Defender 실시간 보호 ON/OFF 제어.
+    1) Tamper Protection이 꺼져 있으면 PowerShell Set-MpPreference로 즉시 반영
+    2) Tamper Protection이 켜져 있으면 Windows 보안 UIA 토글 시도 후 차단 시 DefenderTamperProtectedError 발생
+    """
+    expected_str = "ON" if enabled else "OFF"
+    mp = get_defender_mp_status()
+    if mp.get("realtime") is enabled:
+        cur_sc = find_av_state(DEFENDER_NAME)
+        if cur_sc == expected_str:
+            print(f">>> [Defender] 이미 실시간 보호 {expected_str} 상태 -> 스킵")
+            return
+
+    if not mp.get("tamper"):
+        disable_flag = "$false" if enabled else "$true"
+        print(f">>> [Defender] PowerShell Set-MpPreference -DisableRealtimeMonitoring {disable_flag}")
+        res = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                f"Set-MpPreference -DisableRealtimeMonitoring {disable_flag}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if res.returncode == 0:
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                cur_mp = get_defender_mp_status()
+                if cur_mp.get("realtime") is enabled:
+                    wait_for_av_state(DEFENDER_NAME, expected_str, timeout=max(5.0, deadline - time.time()))
+                    return
+                time.sleep(0.3)
+            raise TimeoutError(f"Defender 실시간 보호 {expected_str} 반영 시간 초과")
+        err_msg = res.stderr.strip() or res.stdout.strip()
+        # 0x800106ba: 타사 백신(알약 등)으로 WinDefend 서비스가 중지(스누즈)된 상태 -> Windows 보안 UIA 폴백
+        if "0x800106ba" not in err_msg:
+            raise AntivirusControlError(f"Set-MpPreference 실패: {err_msg}")
+        print(">>> [Defender] WinDefend 서비스 스누즈 상태(0x800106ba) 감지 -> Windows 보안 UIA로 전환 시도")
+
+    # Tamper Protection 활성화 또는 WinDefend 스누즈(0x800106ba) 상태: Windows 보안 UIA 토글 시도
+    print(">>> [Defender] Windows 보안 UIA로 실시간 보호 전환 시도")
+    close_windows_security_windows()
+    os.startfile("windowsdefender://threat" if enabled else "windowsdefender://threatsettings")
+    win = find_windows_security_window(timeout=10.0)
+    if win is None:
+        raise DefenderTamperProtectedError(
+            "Windows Defender 변조 보호(Tamper Protection)가 켜져 있으며 Windows 보안 창을 열 수 없습니다."
+        )
+    try:
+        # enabled=True이고 WinDefend가 스누즈 상태였다면 '바이러스 및 위협 방지' 화면의 '켜기'/'다시 시작' 버튼 먼저 확인
+        if enabled:
+            wake_deadline = time.time() + 5.0
+            while time.time() < wake_deadline:
+                if find_av_state(DEFENDER_NAME) == "ON":
+                    return
+                for btn in win.descendants(control_type="Button"):
+                    nm = (btn.element_info.name or "").strip()
+                    if nm in ("켜기", "지금 다시 시작", "다시 시작") and btn.is_enabled():
+                        print(f">>> [Defender] Windows 보안 '{nm}' 버튼 클릭")
+                        _click_uia_control(btn)
+                        time.sleep(1.5)
+                        break
+                if find_av_state(DEFENDER_NAME) == "ON":
+                    return
+                # 설정 관리 링크가 있으면 클릭해 실시간 보호 토글 화면으로 진입
+                for lnk in win.descendants(control_type="Hyperlink"):
+                    if (lnk.element_info.name or "").strip() == "설정 관리":
+                        _click_uia_control(lnk)
+                        time.sleep(1.0)
+                        break
+                break
+
+        toggle = None
+        deadline = time.time() + 8.0
+        while time.time() < deadline:
+            if find_av_state(DEFENDER_NAME) == expected_str:
+                return
+            for btn in win.descendants(control_type="Button"):
+                nm = (btn.element_info.name or "").strip()
+                aid = btn.element_info.automation_id or ""
+                if nm == "실시간 보호 기능" and aid == "settingToggle":
+                    toggle = btn
+                    break
+            if toggle is not None:
+                break
+            time.sleep(0.3)
+
+        if toggle is None:
+            if find_av_state(DEFENDER_NAME) == expected_str:
+                return
+            raise DefenderTamperProtectedError(
+                "Windows 보안 > 바이러스 및 위협 방지 설정에서 '실시간 보호 기능' 토글을 찾을 수 없습니다."
+            )
+
+        desired_state = 1 if enabled else 0
+        if toggle.get_toggle_state() != desired_state:
+            print(
+                f">>> [Defender] '실시간 보호 기능' 토글 전환 시도 ({'ON' if enabled else 'OFF'}). "
+                "UAC(사용자 계정 컨트롤) 창이 뜨면 '예'를 승인해 주세요 (최대 20초 대기)..."
+            )
+            try:
+                toggle.toggle()
+            except Exception:
+                toggle.click_input()
+            wait_end = time.time() + 20.0
+            while time.time() < wait_end:
+                try:
+                    if toggle.get_toggle_state() == desired_state:
+                        break
+                except Exception:
+                    pass
+                if find_av_state(DEFENDER_NAME) == expected_str:
+                    break
+                time.sleep(0.35)
+
+        cur_toggle = None
+        try:
+            cur_toggle = toggle.get_toggle_state()
+        except Exception:
+            pass
+        if cur_toggle != desired_state and find_av_state(DEFENDER_NAME) != expected_str:
+            raise DefenderTamperProtectedError(
+                "Windows Defender 변조 보호(Tamper Protection) 및 UAC 보안 데스크톱으로 인해 "
+                "실시간 보호 자동 전환이 차단되었습니다. "
+                "완전 무인 실행을 원하시면 'Windows 보안 > 바이러스 및 위협 방지 설정 > 변조 보호'를 꺼주세요."
+            )
+        try:
+            wait_for_av_state(DEFENDER_NAME, expected_str, timeout=timeout)
+        except TimeoutError as exc:
+            raise DefenderTamperProtectedError(
+                "Windows Defender 변조 보호(Tamper Protection)로 인해 실시간 보호 상태 변경이 반영되지 않았습니다. "
+                "완전 무인 실행을 원하시면 'Windows 보안 > 바이러스 및 위협 방지 설정 > 변조 보호'를 꺼주세요."
+            ) from exc
+    finally:
+        close_windows_security_windows()
+
+
+def inspect_windows_security_after_remediate(
+    enter_threat_page: bool = False,
+    wait_defender_auto_on: float = 0.0,
+    action: Optional[str] = None,
+    close_after: bool = True,
+    timeout: float = 10.0,
+) -> Dict[str, Any]:
+    """
+    PSI 앱에서 '조치' 버튼 클릭 후 열린 'Windows 보안' 창을 UIA로 검증합니다.
+
+    Args:
+        enter_threat_page: True이면 좌측/대시보드 '바이러스 및 위협 방지' 화면으로 진입해 항목 분석
+        wait_defender_auto_on: >0이면 해당 초 동안 OS 폴백으로 Defender가 자동 ON되는지 폴링 확인
+        action: None | 'defender_on' | 'v3_on'
+        close_after: 검증 완료 후 Windows 보안 창 닫기 여부
+
+    Returns:
+        {
+            "window_found": bool,
+            "is_home_screen": bool,
+            "has_v3_entry": bool,
+            "has_defender_manage_settings": bool,
+            "defender_auto_enabled": bool,
+            "visible_texts": List[str],
+        }
+    """
+    win = find_windows_security_window(timeout=timeout)
+    if win is None:
+        return {
+            "window_found": False,
+            "is_home_screen": False,
+            "has_v3_entry": False,
+            "has_defender_manage_settings": False,
+            "defender_auto_enabled": False,
+            "visible_texts": [],
+        }
+
+    result: Dict[str, Any] = {
+        "window_found": True,
+        "is_home_screen": False,
+        "has_v3_entry": False,
+        "has_defender_manage_settings": False,
+        "defender_auto_enabled": False,
+        "visible_texts": [],
+    }
+
+    try:
+        # 1) Windows 보안 > 홈 화면 출력 확인 (DashboardTileTitle 존재 여부)
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            tiles = [
+                (d.element_info.name or "").strip()
+                for d in win.descendants(control_type="Text")
+                if (d.element_info.automation_id or "") == "DashboardTileTitle"
+            ]
+            if any("바이러스 및 위협 방지" in t for t in tiles):
+                result["is_home_screen"] = True
+                break
+            time.sleep(0.25)
+
+        # 2) 알약 단독 분기 ①/②: 조치 클릭 직후 OS 폴백으로 Defender가 자동 ON 되는지 확인
+        if wait_defender_auto_on > 0:
+            poll_end = time.time() + wait_defender_auto_on
+            while time.time() < poll_end:
+                if find_av_state(DEFENDER_NAME) == "ON":
+                    result["defender_auto_enabled"] = True
+                    break
+                time.sleep(0.4)
+        else:
+            result["defender_auto_enabled"] = find_av_state(DEFENDER_NAME) == "ON"
+
+        # 3) 바이러스 및 위협 방지 페이지 진입 및 항목 분석
+        if enter_threat_page or action in ("defender_on", "v3_on"):
+            nav_item = None
+            for item in win.descendants(control_type="ListItem"):
+                nm = (item.element_info.name or "").strip()
+                if nm == "바이러스 및 위협 방지":
+                    nav_item = item
+                    break
+            if nav_item is not None:
+                _click_uia_control(nav_item)
+                time.sleep(1.0)
+
+            texts: List[str] = []
+            buttons: List[Any] = []
+            for d in win.descendants():
+                ct = d.element_info.control_type
+                nm = (d.element_info.name or "").strip()
+                if not nm:
+                    continue
+                if ct in ("Text", "Button", "Hyperlink"):
+                    texts.append(nm)
+                if ct in ("Button", "Hyperlink"):
+                    buttons.append(d)
+
+            result["visible_texts"] = texts
+            result["has_v3_entry"] = any("V3" in t or "AhnLab" in t for t in texts)
+            result["has_defender_manage_settings"] = any("설정 관리" in t for t in texts)
+
+            if action == "v3_on":
+                clicked_v3 = False
+                for btn in buttons:
+                    nm = (btn.element_info.name or "").strip()
+                    if nm in ("켜기", "앱 열기", "AhnLab V3 Lite 열기"):
+                        _click_uia_control(btn)
+                        clicked_v3 = True
+                        break
+                if clicked_v3:
+                    try:
+                        wait_for_av_state(V3_NAME, "ON", timeout=15.0)
+                    except TimeoutError:
+                        # 모달만 열린 경우 V3 제어기로 마무리
+                        set_v3_realtime(True, timeout=15.0)
+                else:
+                    set_v3_realtime(True, timeout=15.0)
+            elif action == "defender_on":
+                set_defender_realtime(True, timeout=15.0)
+
+        return result
+    finally:
+        if close_after:
+            close_windows_security_windows()
+
+
+# ---------------------------------------------------------------------------
+# V3 Lite / 알약(ALYac) 설치 · 제거 · 실시간 감시 제어
+# ---------------------------------------------------------------------------
+
+def _is_system_titlebar_button(btn) -> bool:
+    """창 우측 상단 최소화/최대화/닫기(X) 시스템 버튼 여부 판별"""
+    try:
+        aid = (btn.element_info.automation_id or "").strip().lower()
+        name = (btn.element_info.name or "").strip()
+        if aid in ("close", "minimize", "maximize", "minimize-restore"):
+            return True
+        if name in ("닫기", "최소화", "최대화", "복원", "Close", "Minimize", "Maximize"):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _dismiss_cancel_confirm_dialog_if_present() -> bool:
+    """실수로 '설치 종료 / 설치를 취소하시겠습니까?' 팝업이 뜬 경우 '아니요'를 눌러 복귀"""
+    for win in Desktop(backend="uia").windows():
+        try:
+            title = (win.window_text() or "").strip()
+            if "설치 종료" in title or "설치 취소" in title:
+                for btn in win.descendants(control_type="Button"):
+                    bname = (btn.element_info.name or "").strip()
+                    if "아니요" in bname or bname.lower().startswith("no"):
+                        print(f">>> [설치 마법사] '{title}' 취소 확인 팝업 감지 -> '{bname}' 클릭")
+                        _click_uia_control(btn)
+                        time.sleep(0.5)
+                        return True
+        except Exception:
+            continue
+    return False
+
+
+def dismiss_v3_popups_and_browser() -> int:
+    """
+    V3 Lite 설치·실행·제거 중 수시로 뜨는 부가 창들을 자동으로 정리합니다:
+    1) 'V3 365 클리닉' 웹사이트가 열린 브라우저 창 닫기
+    2) 가운데 '알림' 팝업: '쇼핑 즐겨찾기 설정' 체크박스 해제 후 X(닫기) 클릭
+    3) 우측 하단 '스마트 검사 사용 안내' 등 알림 팝업: '지금 다시 시작' 대신 '닫기' 클릭
+    """
+    closed_count = 0
+    for win in Desktop(backend="uia").windows():
+        try:
+            title = (win.window_text() or "").strip()
+            if not title:
+                continue
+
+            # 1) V3 365 클리닉 웹사이트 브라우저 창 닫기
+            if "V3 365 클리닉" in title:
+                print(f">>> [V3 정리] 웹사이트 브라우저 창 닫기: {title!r}")
+                win.close()
+                closed_count += 1
+                continue
+
+            # 2) V3 부가 알림/팝업 창 처리 (메인 창 width>=700 및 설치/제거 마법사 제외)
+            if "AhnLab V3 Lite" in title or title == "알림":
+                if "설치" in title or "제거" in title:
+                    continue
+                rect = win.rectangle()
+                is_main_v3 = title == "AhnLab V3 Lite" and rect.width() >= 700 and rect.height() >= 550
+                if is_main_v3:
+                    continue
+
+                # 쇼핑 즐겨찾기 / 바로가기 체크박스가 있으면 반드시 체크 해제
+                has_shopping_cb = False
+                for cb in win.descendants(control_type="CheckBox"):
+                    cb_name = (cb.element_info.name or "").strip()
+                    if any(k in cb_name for k in ("쇼핑", "즐겨찾기", "바로가기")):
+                        has_shopping_cb = True
+                        try:
+                            if cb.get_toggle_state() == 1:
+                                print(f">>> [V3 정리] 체크박스 해제: {cb_name!r}")
+                                cb.toggle()
+                                time.sleep(0.2)
+                        except Exception:
+                            pass
+
+                # '알림' 팝업(쇼핑 즐겨찾기 설정)은 X 닫기 우선, '스마트 검사 사용 안내' 등은 '닫기' 버튼 클릭
+                clicked_close = False
+                if has_shopping_cb:
+                    try:
+                        print(f">>> [V3 정리] 쇼핑 즐겨찾기 해제 후 팝업 X 닫기: {title!r}")
+                        win.close()
+                        clicked_close = True
+                    except Exception:
+                        pass
+
+                if not clicked_close:
+                    for btn in win.descendants(control_type="Button"):
+                        bname = (btn.element_info.name or "").strip()
+                        if bname == "닫기" and btn.is_enabled():
+                            print(f">>> [V3 정리] 팝업 '{title}' -> '닫기' 클릭")
+                            _click_uia_control(btn)
+                            clicked_close = True
+                            break
+                if not clicked_close:
+                    try:
+                        win.close()
+                        clicked_close = True
+                    except Exception:
+                        pass
+                if clicked_close:
+                    closed_count += 1
+        except Exception:
+            continue
+    return closed_count
+
+
+def _drive_wizard_until_exit(
+    proc: subprocess.Popen,
+    window_keywords: Tuple[str, ...],
+    advance_buttons: Tuple[str, ...],
+    finish_buttons: Tuple[str, ...],
+    timeout: float = 240.0,
+    uncheck_keywords: Tuple[str, ...] = ("쇼핑", "즐겨찾기", "바로가기", "제휴", "시작페이지"),
+    cleanup_v3_popups: bool = False,
+) -> None:
+    """
+    설치/제거 마법사 창이 종료될 때까지 동의/다음/설치/완료 버튼을 순차 클릭합니다.
+    - 창 타이틀바의 X/'닫기' 버튼과 '취소'/'아니요'/'뒤로'/'지금 다시 시작' 버튼은 절대 클릭하지 않음
+    - '쇼핑 바로가기' 등 제휴/옵션 체크박스는 반드시 체크 해제 후 진행
+    """
+    forbidden_exact = {
+        "닫기", "취소", "아니요", "아니오", "이전", "< 뒤로", "뒤로",
+        "최소화", "최대화", "Close", "Cancel", "지금 다시 시작", "자세히 보기", "찾아보기...",
+    }
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if cleanup_v3_popups:
+            dismiss_v3_popups_and_browser()
+
+        if proc.poll() is not None:
+            return
+        if _dismiss_cancel_confirm_dialog_if_present():
+            continue
+
+        for win in Desktop(backend="uia").windows():
+            try:
+                title = (win.window_text() or "").strip()
+                if not any(kw.lower() in title.lower() for kw in window_keywords):
+                    continue
+                if "설치 종료" in title or "취소" in title or "V3 365 클리닉" in title:
+                    continue
+
+                # 1) 제휴/쇼핑 바로가기 체크박스 반드시 해제 + 약관 동의 체크박스 체크
+                for cb in win.descendants(control_type="CheckBox"):
+                    cb_name = (cb.element_info.name or "").strip()
+                    if any(k in cb_name for k in uncheck_keywords):
+                        try:
+                            if cb.get_toggle_state() == 1:
+                                print(f">>> [마법사] 제휴/쇼핑 체크박스 해제: {cb_name!r}")
+                                cb.toggle()
+                                time.sleep(0.2)
+                        except Exception:
+                            pass
+                    elif any(k in cb_name for k in ("동의", "약관", "사용권")):
+                        try:
+                            if cb.get_toggle_state() == 0:
+                                print(f">>> [마법사] 약관 동의 체크: {cb_name!r}")
+                                cb.toggle()
+                                time.sleep(0.2)
+                        except Exception:
+                            pass
+
+                # 2) 설치/제거 완료 버튼 탐색 (타이틀바 X/'닫기' 버튼 제외)
+                clicked = False
+                for btn in win.descendants(control_type="Button"):
+                    if _is_system_titlebar_button(btn):
+                        continue
+                    bname = (btn.element_info.name or "").strip()
+                    if not bname or bname in forbidden_exact or not btn.is_enabled():
+                        continue
+                    if any(fb == bname or fb in bname for fb in finish_buttons):
+                        print(f">>> [마법사] '{title}' 완료 버튼 클릭: {bname!r}")
+                        _click_uia_control(btn)
+                        clicked = True
+                        time.sleep(0.8)
+                        break
+                if clicked:
+                    continue
+
+                # 3) 진행 버튼 탐색 (확인, 다음 >, 동의(A), 설치 등)
+                for btn in win.descendants(control_type="Button"):
+                    if _is_system_titlebar_button(btn):
+                        continue
+                    bname = (btn.element_info.name or "").strip()
+                    if not bname or bname in forbidden_exact or not btn.is_enabled():
+                        continue
+                    if any(ab == bname or ab in bname for ab in advance_buttons):
+                        print(f">>> [마법사] '{title}' 진행 버튼 클릭: {bname!r}")
+                        _click_uia_control(btn)
+                        time.sleep(0.8)
+                        break
+            except Exception:
+                continue
+        time.sleep(1.0)
+    raise TimeoutError(f"설치/제거 마법사 완료 대기 시간 초과: keywords={window_keywords}")
+
+
+def install_v3(timeout: float = 240.0) -> None:
+    """
+    AhnLab V3 Lite 가시(GUI) 설치 (이미 설치되어 있으면 스킵).
+    - 타사 백신 충돌 경고 팝업('확인'), 약관/ASD 동의, 설치, 쇼핑 바로가기 체크 해제 후 완료 처리
+    - 설치 직후 뜨는 우측 하단 안내 팝업('닫기'), '알림' 쇼핑 즐겨찾기 해제 후 X, 'V3 365 클리닉' 브라우저 창 정리
+    """
+    if is_v3_installed():
+        print(">>> [V3] 이미 설치됨 -> 스킵")
+        dismiss_v3_popups_and_browser()
+        return
+    if not V3_INSTALLER.exists():
+        raise FileNotFoundError(f"V3 설치 파일이 없습니다: {V3_INSTALLER}")
+
+    print(f">>> [V3] 가시(GUI) 설치 시작: {V3_INSTALLER}")
+    proc = subprocess.Popen([str(V3_INSTALLER)])
+    _drive_wizard_until_exit(
+        proc=proc,
+        window_keywords=("AhnLab V3 Lite 설치", "V3 Lite", "AhnLab"),
+        advance_buttons=("확인", "예(Y)", "다음", "동의", "설치"),
+        finish_buttons=("마침", "완료"),
+        timeout=timeout,
+        cleanup_v3_popups=True,
+    )
+
+    # 설치 직후 뜨는 우측 하단 알림 / 쇼핑 즐겨찾기 팝업 / V3 365 클리닉 웹사이트 창 정리
+    cleanup_end = time.time() + 12.0
+    while time.time() < cleanup_end:
+        dismiss_v3_popups_and_browser()
+        if find_av_state(V3_NAME) is not None:
+            break
+        time.sleep(0.8)
+
+    wait_for_av_state(V3_NAME, "ON", timeout=60.0)
+    dismiss_v3_popups_and_browser()
+    print(">>> [V3] 설치 및 SecurityCenter2 ON 등록 확인 완료")
+
+
+def _parse_uninstall_cmd(cmd: str) -> List[str]:
+    """
+    레지스트리 UninstallString에 따옴표 없이 공백 경로가 포함된 경우
+    (예: 'C:\\Program Files\\AhnLab\\V3Lite40\\Uninst.exe -Uninstall') 안전하게 [exe, *args]로 분리합니다.
+    """
+    import shlex
+
+    raw = (cmd or "").strip()
+    if not raw:
+        return []
+    if raw.startswith('"'):
+        return shlex.split(raw, posix=False)
+    lower = raw.lower()
+    exe_idx = lower.find(".exe")
+    if exe_idx != -1:
+        exe_path = raw[: exe_idx + 4].strip()
+        rest = raw[exe_idx + 4 :].strip()
+        return [exe_path] + (shlex.split(rest, posix=False) if rest else [])
+    return shlex.split(raw, posix=False)
+
+
+def _launch_uninstall_via_appwiz(program_keyword: str, timeout: float = 15.0) -> None:
+    """
+    V3 Lite 등 자체 보호로 Uninst.exe 직접 실행이 차단(WinError 5)되는 경우,
+    Windows 공식 제어판(control.exe appwiz.cpl / 프로그램 및 기능)에서 해당 항목을 선택해 '제거'를 실행합니다.
+    """
+    from core.desktop_utils import bring_window_to_front
+
+    print(f">>> [제어판 제거] appwiz.cpl에서 '{program_keyword}' 제거 실행 시도...")
+    subprocess.Popen(["control.exe", "appwiz.cpl"])
+    win = None
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        for w in Desktop(backend="uia").windows():
+            try:
+                if "프로그램 및 기능" in (w.window_text() or ""):
+                    win = w
+                    break
+            except Exception:
+                continue
+        if win is not None:
+            break
+        time.sleep(0.4)
+    if win is None:
+        raise AntivirusControlError("제어판 '프로그램 및 기능'(appwiz.cpl) 창을 열지 못했습니다.")
+
+    try:
+        bring_window_to_front(win.handle)
+        time.sleep(1.2)
+        target_item = None
+        for item in win.descendants(control_type="ListItem"):
+            nm = (item.element_info.name or "").strip()
+            if program_keyword.lower() in nm.lower():
+                target_item = item
+                break
+        if target_item is None:
+            raise AntivirusControlError(f"프로그램 및 기능 목록에서 '{program_keyword}' 항목을 찾지 못했습니다.")
+
+        try:
+            target_item.select()
+        except Exception:
+            target_item.click_input()
+        time.sleep(0.5)
+
+        clicked = False
+        for btn in win.descendants(control_type="Button"):
+            bname = (btn.element_info.name or "").strip()
+            if bname in ("제거", "제거/변경", "Uninstall"):
+                _click_uia_control(btn)
+                clicked = True
+                break
+        if not clicked:
+            target_item.click_input(double=True)
+        time.sleep(1.5)
+    finally:
+        try:
+            win.close()
+        except Exception:
+            pass
+
+
+def uninstall_v3(timeout: float = 240.0) -> None:
+    """AhnLab V3 Lite 가시(GUI) 제거 (미설치 상태면 스킵)"""
+    if not is_v3_installed():
+        print(">>> [V3] 미설치 상태 -> 제거 스킵")
+        return
+    entry = _find_uninstall_entry(("AhnLab V3 Lite", "V3 Lite"))
+    if not entry:
+        raise AntivirusControlError("V3 Lite 제거 정보를 레지스트리에서 찾을 수 없습니다.")
+    cmd = entry.get("UninstallString") or entry.get("QuietUninstallString")
+    if not cmd:
+        raise AntivirusControlError(f"V3 Lite UninstallString 비어 있음: {entry}")
+
+    dismiss_v3_popups_and_browser()
+    cmd_args = _parse_uninstall_cmd(cmd)
+    print(f">>> [V3] 가시(GUI) 제거 시작: {cmd_args}")
+    try:
+        proc = subprocess.Popen(cmd_args)
+    except PermissionError:
+        _launch_uninstall_via_appwiz("AhnLab V3 Lite")
+        proc = None
+
+    if proc is not None:
+        _drive_wizard_until_exit(
+            proc=proc,
+            window_keywords=("V3 Lite", "AhnLab", "제거", "삭제"),
+            advance_buttons=("제거", "삭제", "다음", "예(Y)", "예", "확인"),
+            finish_buttons=("마침", "완료"),
+            timeout=timeout,
+            cleanup_v3_popups=True,
+        )
+    else:
+        # appwiz.cpl로 실행된 경우, 제거 마법사 창이 사라지고 SecurityCenter2에서 V3가 제거될 때까지 구동
+        captcha_notified = False
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if not is_v3_installed():
+                break
+            for win in Desktop(backend="uia").windows():
+                try:
+                    title = (win.window_text() or "").strip()
+                    if "제거" not in title or ("V3" not in title and "AhnLab" not in title):
+                        continue
+                    if "popup -" in title.lower() or "V3 365 클리닉" in title:
+                        continue
+
+                    win_texts = [
+                        (t.element_info.name or "").strip()
+                        for t in win.descendants(control_type="Text")
+                        if t.element_info.name
+                    ]
+                    # 보안 문자(CAPTCHA) 화면 감지 시 사용자 안내 출력 후 대기
+                    if any("보안 문자" in t for t in win_texts):
+                        if not captcha_notified:
+                            print(
+                                "\n>>> [사용자 입력 필요] 'AhnLab V3 Lite 제거' 창에 보안 문자를 입력하고 "
+                                "[제거] 버튼을 눌러주세요! (입력 완료까지 대기 중...)\n"
+                            )
+                            captcha_notified = True
+                        continue
+
+                    # 제거 취소 확인 팝업이면 절대 '예'를 누르지 않고 '아니요' 클릭
+                    if any("취소" in t for t in win_texts):
+                        for btn in win.descendants(control_type="Button"):
+                            bname = (btn.element_info.name or "").strip()
+                            if "아니요" in bname or bname == "아니오":
+                                _click_uia_control(btn)
+                                time.sleep(0.5)
+                                break
+                        continue
+
+                    for btn in win.descendants(control_type="Button"):
+                        if _is_system_titlebar_button(btn):
+                            continue
+                        bname = (btn.element_info.name or "").strip()
+                        if not bname or not btn.is_enabled():
+                            continue
+                        if bname in ("취소", "아니요", "아니오", "아니요(N)", "닫기", "지금 다시 시작", "< 뒤로"):
+                            continue
+                        if any(k in bname for k in ("마침", "완료", "제거", "삭제", "다음", "예(Y)", "예", "확인")):
+                            print(f">>> [V3 제거 마법사] '{title}' -> {bname!r} 클릭")
+                            _click_uia_control(btn)
+                            time.sleep(0.8)
+                            break
+                except Exception:
+                    continue
+            time.sleep(1.0)
+
+    wait_for_av_state(V3_NAME, None, timeout=60.0)
+    # 제거 완료 후 남아 있는 'AhnLab V3 Lite 제거를 끝냈습니다.' -> '확인' 팝업까지 반드시 클릭
+    finish_deadline = time.time() + 10.0
+    while time.time() < finish_deadline:
+        found_finish = False
+        for win in Desktop(backend="uia").windows():
+            try:
+                title = (win.window_text() or "").strip()
+                if "제거" in title and ("V3" in title or "AhnLab" in title):
+                    found_finish = True
+                    for btn in win.descendants(control_type="Button"):
+                        if _is_system_titlebar_button(btn):
+                            continue
+                        bname = (btn.element_info.name or "").strip()
+                        if bname in ("확인", "마침", "완료") and btn.is_enabled():
+                            print(f">>> [V3 제거 완료] '{title}' -> '{bname}' 클릭")
+                            _click_uia_control(btn)
+                            time.sleep(0.6)
+                            break
+            except Exception:
+                continue
+        if not found_finish:
+            break
+        time.sleep(0.5)
+    time.sleep(1.0)
+    dismiss_v3_popups_and_browser()
+    print(">>> [V3] 제거 완료")
+
+
+def install_alyac(timeout: float = 240.0) -> None:
+    """
+    알약(ALYac 3.0) 설치 (이미 설치되어 있으면 스킵).
+    실제 흐름:
+      1) ALYac30 (1).exe -> '알약 3.0 설치' 창 -> '동의(A)' 클릭 (프로세스는 rc=10으로 종료되며 '알매니저'로 핸드오프)
+      2) '알매니저' 창 -> '설치를 시작합니다.' 클릭 -> 설치 완료 모달('알약 v3.0 설치가 완료되었습니다.') -> '확인' 클릭
+      3) SecurityCenter2에 '알약' ON 등록될 때까지 Polling 대기
+    """
+    if is_alyac_installed():
+        print(">>> [알약] 이미 설치됨 -> 스킵")
+        return
+    if not ALYAC_INSTALLER.exists():
+        raise FileNotFoundError(f"알약 설치 파일이 없습니다: {ALYAC_INSTALLER}")
+
+    print(f">>> [알약] 설치 시작: {ALYAC_INSTALLER}")
+    proc = subprocess.Popen([str(ALYAC_INSTALLER)])
+
+    # 1단계: '알약 3.0 설치' 약관 동의 ('동의(A)')
+    _drive_wizard_until_exit(
+        proc=proc,
+        window_keywords=("알약", "ALYac"),
+        advance_buttons=("동의", "다음", "빠른 설치", "설치", "확인"),
+        finish_buttons=("마침", "완료"),
+        timeout=min(90.0, timeout),
+    )
+
+    # 2단계: '알매니저' 창에서 '설치를 시작합니다.' -> 설치 완료 후 '확인' 클릭
+    deadline = time.time() + timeout
+    started_install = False
+    completed_install = False
+    while time.time() < deadline:
+        if find_av_state(ALYAC_NAME) == "ON":
+            completed_install = True
+            break
+
+        for win in Desktop(backend="uia").windows():
+            try:
+                title = (win.window_text() or "").strip()
+                if "알매니저" not in title and "ALToolsManager" not in title:
+                    continue
+
+                # 모달 텍스트 확인 ('설치가 완료되었습니다')
+                texts = [
+                    (t.element_info.name or "").strip()
+                    for t in win.descendants(control_type="Text")
+                    if t.element_info.name
+                ]
+                is_done_modal = any("설치가 완료되었습니다" in t for t in texts)
+
+                for btn in win.descendants(control_type="Button"):
+                    if _is_system_titlebar_button(btn):
+                        continue
+                    bname = (btn.element_info.name or "").strip()
+                    if not bname or not btn.is_enabled():
+                        continue
+                    if is_done_modal and bname in ("제품 실행", "확인"):
+                        # '제품 실행'을 우선 클릭해 알약 트레이 아이콘(AYAgent)이 정상 상주하도록 함
+                        if bname == "제품 실행":
+                            print(f">>> [알매니저] 설치 완료 모달 '{bname}' 클릭")
+                            _click_uia_control(btn)
+                            completed_install = True
+                            time.sleep(1.5)
+                            break
+                    if bname == "동의":
+                        print(">>> [알매니저] 사용권 계약서 '동의' 버튼 클릭")
+                        _click_uia_control(btn)
+                        time.sleep(1.2)
+                        break
+                    if not started_install and "설치를 시작합니다" in bname:
+                        print(f">>> [알매니저] '{bname}' 버튼 클릭")
+                        _click_uia_control(btn)
+                        started_install = True
+                        time.sleep(1.5)
+                        break
+            except Exception:
+                continue
+
+        if completed_install:
+            break
+        time.sleep(1.0)
+
+    # 알매니저 창 정리
+    for win in Desktop(backend="uia").windows():
+        try:
+            if "알매니저" in (win.window_text() or ""):
+                win.close()
+        except Exception:
+            pass
+
+    wait_for_av_state(ALYAC_NAME, "ON", timeout=60.0)
+    print(">>> [알약] 설치 및 SecurityCenter2 ON 등록 확인 완료")
+
+
+def uninstall_alyac(timeout: float = 240.0) -> None:
+    """알약(ALYac) 가시(GUI) 제거 (미설치 상태면 스킵, WinError 5 시 제어판 appwiz.cpl 폴백)"""
+    if not is_alyac_installed():
+        print(">>> [알약] 미설치 상태 -> 제거 스킵")
+        return
+    entry = _find_uninstall_entry(("알약", "ALYac"))
+    if not entry:
+        raise AntivirusControlError("알약 제거 정보를 레지스트리에서 찾을 수 없습니다.")
+    cmd = entry.get("UninstallString") or entry.get("QuietUninstallString")
+    if not cmd:
+        raise AntivirusControlError(f"알약 UninstallString 비어 있음: {entry}")
+
+    cmd_args = _parse_uninstall_cmd(cmd)
+    print(f">>> [알약] 제거 시작: {cmd_args}")
+    try:
+        proc = subprocess.Popen(cmd_args)
+    except PermissionError:
+        _launch_uninstall_via_appwiz("알약")
+        proc = None
+
+    if proc is not None:
+        _drive_wizard_until_exit(
+            proc=proc,
+            window_keywords=("알약", "ALYac", "제거", "삭제"),
+            advance_buttons=("제거", "삭제", "다음", "예(Y)", "예", "확인"),
+            finish_buttons=("마침", "완료"),
+            timeout=timeout,
+        )
+    else:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if not is_alyac_installed():
+                break
+            for win in Desktop(backend="uia").windows():
+                try:
+                    title = (win.window_text() or "").strip()
+                    if not any(k in title for k in ("알약", "ALYac", "제거", "삭제")):
+                        continue
+                    for btn in win.descendants(control_type="Button"):
+                        if _is_system_titlebar_button(btn):
+                            continue
+                        bname = (btn.element_info.name or "").strip()
+                        if not bname or not btn.is_enabled():
+                            continue
+                        if bname in ("취소", "아니요", "아니오", "닫기", "지금 다시 시작", "아니요(N)"):
+                            continue
+                        if any(k in bname for k in ("마침", "완료", "제거", "삭제", "다음", "예(Y)", "예", "확인")):
+                            print(f">>> [알약 제거 마법사] '{title}' -> {bname!r} 클릭")
+                            _click_uia_control(btn)
+                            time.sleep(0.8)
+                            break
+                except Exception:
+                    continue
+            time.sleep(1.0)
+    wait_for_av_state(ALYAC_NAME, None, timeout=60.0)
+    print(">>> [알약] 제거 완료")
+
+
+def ensure_installed_suite(need_v3: bool, need_alyac: bool) -> None:
+    """
+    목표 Suite에 맞춰 필요한 백신만 설치/제거합니다 (멱등성 보장).
+    - Suite 1 (Defender 단독): need_v3=False, need_alyac=False
+    - Suite 2 (알약 단독):     need_v3=False, need_alyac=True
+    - Suite 3 (V3 + 알약):     need_v3=True,  need_alyac=True
+    - Suite 4 (V3 단독):       need_v3=True,  need_alyac=False
+    """
+    if not need_v3 and is_v3_installed():
+        uninstall_v3()
+    if not need_alyac and is_alyac_installed():
+        uninstall_alyac()
+    if need_alyac and not is_alyac_installed():
+        install_alyac()
+    if need_v3 and not is_v3_installed():
+        install_v3()
+
+
+def _toggle_third_party_realtime_uia(
+    product_label: str,
+    window_keywords: Tuple[str, ...],
+    exe_candidates: Tuple[Path, ...],
+    toggle_keywords: Tuple[str, ...],
+    enabled: bool,
+    timeout: float = 20.0,
+) -> None:
+    """타사 백신(V3 Lite / 알약) UIA 기반 실시간 감시 ON/OFF 전환 및 SecurityCenter2 반영 대기"""
+    expected_str = "ON" if enabled else "OFF"
+    if find_av_state(product_label) == expected_str:
+        print(f">>> [{product_label}] 이미 실시간 감시 {expected_str} 상태 -> 스킵")
+        return
+
+    # 앱 창 탐색, 없으면 실행 파일로 기동
+    target_win = None
+    for win in Desktop(backend="uia").windows():
+        try:
+            title = (win.window_text() or "").strip()
+            if any(kw.lower() in title.lower() for kw in window_keywords):
+                target_win = win
+                break
+        except Exception:
+            continue
+
+    if target_win is None:
+        for exe in exe_candidates:
+            if exe.exists():
+                subprocess.Popen([str(exe)])
+                break
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            for win in Desktop(backend="uia").windows():
+                try:
+                    title = (win.window_text() or "").strip()
+                    if any(kw.lower() in title.lower() for kw in window_keywords):
+                        target_win = win
+                        break
+                except Exception:
+                    continue
+            if target_win is not None:
+                break
+            time.sleep(0.5)
+
+    if target_win is None:
+        raise AntivirusControlError(
+            f"{product_label} 메인 창을 열지 못해 실시간 감시를 {expected_str}로 전환할 수 없습니다."
+        )
+
+    toggled = False
+    for ctrl in target_win.descendants():
+        try:
+            ct = ctrl.element_info.control_type
+            nm = (ctrl.element_info.name or "").strip()
+            if ct in ("Button", "CheckBox") and any(kw in nm for kw in toggle_keywords):
+                _click_uia_control(ctrl)
+                toggled = True
+                break
+        except Exception:
+            continue
+
+    if not toggled:
+        raise AntivirusControlError(
+            f"{product_label} 창에서 실시간 감시 토글 컨트롤({toggle_keywords})을 찾지 못했습니다."
+        )
+
+    # 일시 중지/확인 팝업이 뜨는 경우 자동 확인
+    time.sleep(0.6)
+    for win in Desktop(backend="uia").windows():
+        try:
+            title = (win.window_text() or "").strip()
+            if any(kw.lower() in title.lower() for kw in window_keywords):
+                for btn in win.descendants(control_type="Button"):
+                    bname = (btn.element_info.name or "").strip()
+                    if bname in ("예", "확인", "적용", "끄기", "일시 중지"):
+                        _click_uia_control(btn)
+                        break
+        except Exception:
+            continue
+
+    wait_for_av_state(product_label, expected_str, timeout=timeout)
+
+
+def set_v3_realtime(enabled: bool, timeout: float = 25.0) -> None:
+    """
+    AhnLab V3 Lite 실시간 검사 ON/OFF 제어.
+    - 'AhnLab V3 Lite' 메인 창 -> '보안 상태 설정' -> '실시간 검사 사용 안 함'(OFF->ON) / '실시간 검사 사용'(ON->OFF)
+    """
+    from core.desktop_utils import bring_window_to_front
+
+    expected_str = "ON" if enabled else "OFF"
+    if find_av_state(V3_NAME) == expected_str:
+        print(f">>> [{V3_NAME}] 이미 실시간 검사 {expected_str} 상태 -> 스킵")
+        return
+
+    dismiss_v3_popups_and_browser()
+
+    def _find_v3_main():
+        for w in Desktop(backend="uia").windows():
+            try:
+                t = (w.window_text() or "").strip()
+                if t == "AhnLab V3 Lite":
+                    r = w.rectangle()
+                    if r.width() >= 700 and r.height() >= 550:
+                        return w
+            except Exception:
+                continue
+        return None
+
+    win = _find_v3_main()
+    if win is None:
+        # V3 자체 보호로 v3lite4.exe 직접 실행 시 WinError 5가 발생하므로 Windows 보안 '앱 열기'로 기동
+        print(">>> [AhnLab V3 Lite] 메인 창 미표시 -> Windows 보안 '앱 열기'로 V3 창 열기 시도")
+        close_windows_security_windows()
+        os.startfile("windowsdefender://threat")
+        sec_win = find_windows_security_window(timeout=10.0)
+        if sec_win is not None:
+            time.sleep(1.2)
+            for lnk in sec_win.descendants(control_type="Hyperlink"):
+                if (lnk.element_info.name or "").strip() == "앱 열기":
+                    _click_uia_control(lnk)
+                    time.sleep(1.5)
+                    break
+            close_windows_security_windows()
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            win = _find_v3_main()
+            if win is not None:
+                break
+            time.sleep(0.4)
+
+    if win is None:
+        raise AntivirusControlError(
+            f"{V3_NAME} 메인 창을 찾지 못해 실시간 검사를 {expected_str}로 전환할 수 없습니다."
+        )
+
+    bring_window_to_front(win.handle)
+    time.sleep(0.5)
+
+    # '보안 상태 설정' 패널이 아직 안 열려 있으면 클릭
+    target_btn_name = "실시간 검사 사용 안 함" if enabled else "실시간 검사 사용"
+    has_rt_btn = any(
+        (b.element_info.name or "").strip() in ("실시간 검사 사용", "실시간 검사 사용 안 함")
+        for b in win.descendants(control_type="Button")
+    )
+    if not has_rt_btn:
+        for b in win.descendants(control_type="Button"):
+            if (b.element_info.name or "").strip() == "보안 상태 설정":
+                _click_uia_control(b)
+                time.sleep(1.0)
+                break
+
+    for b in win.descendants(control_type="Button"):
+        if (b.element_info.name or "").strip() == target_btn_name:
+            print(f">>> [{V3_NAME}] '{target_btn_name}' 클릭 -> {expected_str}")
+            try:
+                b.click_input()
+            except Exception:
+                _click_uia_control(b)
+            break
+
+    # V3 실시간 검사 OFF 시 뜨는 확인 팝업('그래도 끝내시겠습니까?' -> '예(Y)') 자동 클릭
+    import ctypes
+    from pywinauto import Application
+
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if find_av_state(V3_NAME) == expected_str:
+            print(f">>> [{V3_NAME}] 실시간 검사 {expected_str} 반영 확인 완료")
+            dismiss_v3_popups_and_browser()
+            return
+        if not enabled:
+            candidates = []
+            try:
+                ph = ctypes.windll.user32.GetLastActivePopup(win.handle)
+                if ph and ph != win.handle:
+                    candidates.append(Application(backend="uia").connect(handle=ph).window(handle=ph))
+            except Exception:
+                pass
+            for w in Desktop(backend="uia").windows():
+                try:
+                    t = (w.window_text() or "").strip()
+                    if t == "AhnLab V3 Lite":
+                        r = w.rectangle()
+                        if not (r.width() >= 700 and r.height() >= 550):
+                            candidates.append(w)
+                except Exception:
+                    continue
+            for w in candidates:
+                try:
+                    for btn in w.descendants(control_type="Button"):
+                        bn = (btn.element_info.name or "").strip()
+                        if bn in ("예(Y)", "예", "확인") and btn.is_enabled():
+                            print(f">>> [{V3_NAME}] 실시간 검사 종료 확인 팝업 -> '{bn}' 클릭")
+                            _click_uia_control(btn)
+                            time.sleep(0.8)
+                            break
+                except Exception:
+                    continue
+        time.sleep(0.35)
+
+    wait_for_av_state(V3_NAME, expected_str, timeout=5.0)
+    dismiss_v3_popups_and_browser()
+
+
+def set_alyac_realtime(enabled: bool, timeout: float = 25.0) -> None:
+    """
+    알약(ALYac 3.0) 실시간 감시 ON/OFF 제어.
+    - AYMain.exe 홈 화면 우측 상단 '실시간 감시' 토글 버튼(약 31x18 pill)에
+      비동기 PostMessage(BM_CLICK)을 전송하고, 확인 팝업이 뜨면 자동 승인한 뒤
+      SecurityCenter2 반영까지 Polling 대기합니다.
+    """
+    import ctypes
+    import threading
+    import win32con
+    import win32gui
+    from pywinauto import Application
+    from core.desktop_utils import bring_window_to_front
+
+    expected_str = "ON" if enabled else "OFF"
+    if find_av_state(ALYAC_NAME) == expected_str:
+        print(f">>> [{ALYAC_NAME}] 이미 실시간 감시 {expected_str} 상태 -> 스킵")
+        return
+
+    alyac_exes = (
+        Path(r"C:\Program Files\ESTsoft\ALYac\AYMain.exe"),
+        Path(r"C:\Program Files (x86)\ESTsoft\ALYac\AYMain.exe"),
+        Path(r"C:\Program Files\ESTsoft\ALYac\AYUI.exe"),
+    )
+
+    def _find_alyac_win():
+        for w in Desktop(backend="uia").windows():
+            try:
+                t = (w.window_text() or "").strip()
+                if t == "ALYac" or "알약" in t:
+                    return w
+            except Exception:
+                continue
+        return None
+
+    win = _find_alyac_win()
+    opened_by_us = False
+    if win is None:
+        for exe in alyac_exes:
+            if exe.exists():
+                # DETACHED_PROCESS로 실행하여 종료 시 트레이 아이콘(AYAgent)에 영향이 없도록 함
+                os.startfile(str(exe))
+                opened_by_us = True
+                break
+        deadline = time.time() + 12.0
+        while time.time() < deadline:
+            win = _find_alyac_win()
+            if win is not None:
+                break
+            time.sleep(0.4)
+
+    if win is None:
+        raise AntivirusControlError(
+            f"{ALYAC_NAME} 메인 창(AYMain.exe)을 열지 못해 실시간 감시를 {expected_str}로 전환할 수 없습니다."
+        )
+
+    try:
+        bring_window_to_front(win.handle)
+        time.sleep(1.0)
+
+        # 홈 화면 우측의 2개 pill 토글(실시간 감시, 랜섬웨어 차단) 중 상단 버튼 탐색
+        toggles = []
+        for b in win.descendants(control_type="Button"):
+            try:
+                r = b.rectangle()
+                if 24 <= r.width() <= 45 and 12 <= r.height() <= 26:
+                    toggles.append((r.top, b))
+            except Exception:
+                continue
+        toggles.sort(key=lambda x: x[0])
+
+        if not toggles:
+            raise AntivirusControlError(
+                f"{ALYAC_NAME} 메인 창에서 실시간 감시 토글 버튼을 찾지 못했습니다."
+            )
+
+        from PIL import ImageGrab
+
+        rt_btn = toggles[0][1]
+
+        def _is_pill_on() -> bool:
+            r = rt_btn.rectangle()
+            px = ImageGrab.grab((r.left + 4, r.top + 4, r.left + 10, r.top + 10)).getpixel((2, 2))
+            # ON=초록(10, 200, 97), OFF=회색(190, 199, 209)
+            return px[1] > 140 and px[0] < 100
+
+        for attempt in range(2):
+            if find_av_state(ALYAC_NAME) == expected_str:
+                return
+            bring_window_to_front(win.handle)
+            time.sleep(0.3)
+            pill_on = _is_pill_on()
+            if pill_on == enabled:
+                # UI는 이미 목표 상태 -> SecurityCenter2 동기화만 추가 대기
+                try:
+                    wait_for_av_state(ALYAC_NAME, expected_str, timeout=6.0)
+                    return
+                except TimeoutError:
+                    pass
+            print(f">>> [{ALYAC_NAME}] 실시간 감시 토글 -> {expected_str} (BM_CLICK, pill_on={pill_on}, 시도 {attempt + 1})")
+            click_thread = threading.Thread(
+                target=lambda: win32gui.SendMessage(rt_btn.handle, win32con.BM_CLICK, 0, 0),
+                daemon=True,
+            )
+            click_thread.start()
+
+            clicked_confirm_hwnds = set()
+            sub_deadline = time.time() + (timeout / 2.0 if attempt == 0 else timeout)
+            while time.time() < sub_deadline:
+                if find_av_state(ALYAC_NAME) == expected_str:
+                    print(f">>> [{ALYAC_NAME}] 실시간 감시 {expected_str} 반영 확인 완료")
+                    return
+
+                if not enabled:
+                    popup_hwnd = ctypes.windll.user32.GetLastActivePopup(win.handle)
+                    if popup_hwnd and popup_hwnd != win.handle and popup_hwnd not in clicked_confirm_hwnds:
+                        try:
+                            pw = Application(backend="uia").connect(handle=popup_hwnd).window(handle=popup_hwnd)
+                            action_btns = []
+                            for d in pw.descendants(control_type="Button"):
+                                r = d.rectangle()
+                                if r.width() >= 45 and r.height() >= 25:
+                                    action_btns.append((r.left, d))
+                            action_btns.sort(key=lambda x: x[0])
+                            if action_btns:
+                                confirm_btn = action_btns[0][1]
+                                print(f">>> [{ALYAC_NAME}] 실시간 감시 중지 확인 모달 감지 -> '확인' 버튼 클릭")
+                                win32gui.PostMessage(confirm_btn.handle, win32con.BM_CLICK, 0, 0)
+                                clicked_confirm_hwnds.add(popup_hwnd)
+                                time.sleep(0.6)
+                        except Exception:
+                            pass
+                time.sleep(0.35)
+
+        wait_for_av_state(ALYAC_NAME, expected_str, timeout=5.0)
+    finally:
+        # 트레이 아이콘 유지를 위해 프로세스를 terminate하지 않고 창만 닫음(트레이 최소화)
+        if opened_by_us:
+            try:
+                win.close()
+            except Exception:
+                pass
