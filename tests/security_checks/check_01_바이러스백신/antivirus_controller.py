@@ -489,10 +489,126 @@ def _dismiss_cancel_confirm_dialog_if_present() -> bool:
     return False
 
 
+def _close_browser_tab_by_keyword(win, keyword: str = "V3 365 클리닉") -> bool:
+    """
+    브라우저 창 전체를 닫지 않고(사용자 테스트 웹 콘솔 등 다른 탭 보호),
+    특정 키워드가 포함된 단일 탭만 안전하게 닫습니다.
+    """
+    from core.desktop_utils import bring_window_to_front
+
+    protected_keywords = ("PSI QA", "localhost", "127.0.0.1", "TA-PRS")
+
+    # 1차: UIA TabItem에서 해당 탭의 닫기(X) 버튼을 직접 찾아 클릭 (창 전체 종료 절대 금지)
+    try:
+        for tab in win.descendants(control_type="TabItem"):
+            tname = (tab.element_info.name or "").strip()
+            if not tname or keyword not in tname:
+                continue
+            if any(pk.lower() in tname.lower() for pk in protected_keywords):
+                continue
+            for btn in tab.descendants(control_type="Button"):
+                bname = (btn.element_info.name or "").strip()
+                if any(k in bname for k in ("닫기", "Close")):
+                    print(f">>> [V3 정리] 브라우저 단일 탭 닫기 버튼 클릭: {tname!r}")
+                    try:
+                        btn.invoke()
+                    except Exception:
+                        _click_uia_control(btn)
+                    time.sleep(0.4)
+                    return True
+    except Exception:
+        pass
+
+    # 2차: 활성 탭 제목이 정확히 keyword이고 보호 대상 탭이 아닐 때만 Ctrl+W로 현재 탭 1개만 닫기
+    try:
+        cur_title = (win.window_text() or "").strip()
+        if keyword not in cur_title or any(pk.lower() in cur_title.lower() for pk in protected_keywords):
+            return False
+        bring_window_to_front(win.handle)
+        time.sleep(0.25)
+        cur_title_after = (win.window_text() or "").strip()
+        if keyword not in cur_title_after or any(pk.lower() in cur_title_after.lower() for pk in protected_keywords):
+            return False
+        print(f">>> [V3 정리] 브라우저 단일 탭 Ctrl+W 닫기: {cur_title_after!r}")
+        win.type_keys("^w")
+        time.sleep(0.4)
+        return True
+    except Exception:
+        return False
+
+
+def close_alyac_main_window(timeout: float = 5.0) -> bool:
+    """
+    화면에 떠 있는 알약 메인 창('ALYac' / AYMain.exe)만 안전하게 닫아 트레이로 정리합니다.
+    - 트레이 에이전트(AYAgent)는 종료하지 않으므로 실시간 감시 상태에는 영향을 주지 않습니다.
+    - '알약 제거하기' 등 설치/제거 마법사 창은 건드리지 않습니다.
+    """
+    import win32con
+    import win32gui
+
+    closed_any = False
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        found = False
+        for win in Desktop(backend="uia").windows():
+            try:
+                title = (win.window_text() or "").strip()
+                if title not in ("ALYac", "알약"):
+                    continue
+                if not win32gui.IsWindowVisible(win.handle):
+                    continue
+                found = True
+                closed_any = True
+                # 1차: WM_CLOSE / win.close()
+                try:
+                    win.close()
+                except Exception:
+                    try:
+                        win32gui.PostMessage(win.handle, win32con.WM_CLOSE, 0, 0)
+                    except Exception:
+                        pass
+                time.sleep(0.4)
+                # 2차: 여전히 열려 있으면 SC_CLOSE 및 우상단 X 버튼 클릭 시도
+                if win32gui.IsWindow(win.handle) and win32gui.IsWindowVisible(win.handle):
+                    try:
+                        win32gui.PostMessage(win.handle, win32con.WM_SYSCOMMAND, win32con.SC_CLOSE, 0)
+                        time.sleep(0.3)
+                    except Exception:
+                        pass
+                if win32gui.IsWindow(win.handle) and win32gui.IsWindowVisible(win.handle):
+                    try:
+                        wrect = win.rectangle()
+                        top_right_btns = []
+                        for b in win.descendants(control_type="Button"):
+                            br = b.rectangle()
+                            if (
+                                br.width() > 0
+                                and br.height() > 0
+                                and br.top <= wrect.top + 60
+                                and br.right >= wrect.right - 60
+                            ):
+                                top_right_btns.append((br.right, b))
+                        if top_right_btns:
+                            top_right_btns.sort(key=lambda x: x[0])
+                            x_btn = top_right_btns[-1][1]
+                            win32gui.PostMessage(x_btn.handle, win32con.BM_CLICK, 0, 0)
+                            time.sleep(0.4)
+                    except Exception:
+                        pass
+            except Exception:
+                continue
+        if not found:
+            break
+        time.sleep(0.3)
+    if closed_any:
+        print(">>> [알약] 메인 창('ALYac') 닫기 정리 완료")
+    return closed_any
+
+
 def dismiss_v3_popups_and_browser() -> int:
     """
     V3 Lite / 알약 설치·실행·제거 중 수시로 뜨는 부가 창들을 자동으로 정리합니다:
-    1) 'V3 365 클리닉' 웹사이트가 열린 브라우저 창 닫기
+    1) 'V3 365 클리닉' 웹사이트가 열린 브라우저 탭만 닫기 (창 전체 win.close() 금지 -> 테스트 웹 콘솔 보호)
     2) 'popup - AhnLab V3 Lite'('알림'): '쇼핑 즐겨찾기 설정'(APP_CHECKBOX2) 체크 해제(toggle=0 검증) 후 'APP_BUTTON_CLOSE'(X) 클릭
     3) 우측 하단 '스마트 검사 사용 안내' 등 알림 팝업: '지금 다시 시작' 대신 '닫기' 클릭
     4) '알약 제거하기' 재시작 확인 모달(Edit 없음 + 버튼 2개): 우측 '취소' 버튼 BM_CLICK
@@ -508,11 +624,10 @@ def dismiss_v3_popups_and_browser() -> int:
             if not title:
                 continue
 
-            # 1) V3 365 클리닉 웹사이트 브라우저 창 닫기
+            # 1) V3 365 클리닉 웹사이트 브라우저 탭만 닫기 (사용자 웹 콘솔이 열린 브라우저 창 전체를 닫지 않음)
             if "V3 365 클리닉" in title:
-                print(f">>> [V3 정리] 웹사이트 브라우저 창 닫기: {title!r}")
-                win.close()
-                closed_count += 1
+                if _close_browser_tab_by_keyword(win, "V3 365 클리닉"):
+                    closed_count += 1
                 continue
 
             # 2) '알약 제거하기' 재시작 확인 모달 (보안 문자 Edit 입력창이 없고 하단 버튼 2개일 때 우측 '취소' 클릭)
@@ -1022,11 +1137,23 @@ def install_alyac(timeout: float = 240.0) -> None:
             pass
 
     wait_for_av_state(ALYAC_NAME, "ON", timeout=60.0)
+    # '제품 실행'으로 열린 알약 메인 창('ALYac')을 닫아 화면을 가리지 않도록 정리 (트레이 에이전트는 유지)
+    close_alyac_main_window()
     print(">>> [알약] 설치 및 SecurityCenter2 ON 등록 확인 완료")
 
 
 def uninstall_alyac(timeout: float = 240.0) -> None:
-    """알약(ALYac) 가시(GUI) 제거 (미설치 상태면 스킵, WinError 5 시 제어판 appwiz.cpl 폴백)"""
+    """
+    알약(ALYac) 가시(GUI) 제거 (미설치 상태면 스킵, WinError 5 시 제어판 appwiz.cpl 폴백).
+    - 제거 시작 전 화면을 가리는 알약 메인 창('ALYac')을 먼저 닫습니다.
+    - unins000.exe를 사용자 데스크톱('WinSta0\\Default')에 실행하고 '알약 제거하기' 창을 최상단으로 활성화합니다.
+    - 보안 문자(CAPTCHA) 입력 화면 감지 시 사용자 안내 로그를 출력하고 완료까지 대기하며,
+      제거 후 '지금 재시작 하시겠습니까?' 모달은 반드시 '취소'를 눌러 재부팅을 방지합니다.
+    """
+    import win32con
+    import win32gui
+    from core.desktop_utils import bring_window_to_front, switch_to_user_desktop
+
     if not is_alyac_installed():
         print(">>> [알약] 미설치 상태 -> 제거 스킵")
         return
@@ -1037,85 +1164,130 @@ def uninstall_alyac(timeout: float = 240.0) -> None:
     if not cmd:
         raise AntivirusControlError(f"알약 UninstallString 비어 있음: {entry}")
 
+    switch_to_user_desktop()
+    close_alyac_main_window()
+
     cmd_args = _parse_uninstall_cmd(cmd)
     print(f">>> [알약] 제거 시작: {cmd_args}")
+    proc = None
     try:
-        proc = subprocess.Popen(cmd_args)
+        si = subprocess.STARTUPINFO()
+        si.lpDesktop = "WinSta0\\Default"
+        proc = subprocess.Popen(cmd_args, startupinfo=si)
     except PermissionError:
         _launch_uninstall_via_appwiz("알약")
         proc = None
 
-    if proc is not None:
-        _drive_wizard_until_exit(
-            proc=proc,
-            window_keywords=("알약", "ALYac", "제거", "삭제"),
-            advance_buttons=("제거", "삭제", "다음", "예(Y)", "예", "확인"),
-            finish_buttons=("마침", "완료"),
-            timeout=timeout,
-        )
-    else:
-        captcha_notified = False
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            if not is_alyac_installed():
-                break
-            for win in Desktop(backend="uia").windows():
-                try:
-                    title = (win.window_text() or "").strip()
-                    if not any(k in title for k in ("알약", "ALYac", "제거", "삭제")):
-                        continue
+    captcha_notified = False
+    brought_hwnds = set()
+    deadline = time.time() + timeout
 
-                    win_texts = [
-                        (t.element_info.name or "").strip()
-                        for t in win.descendants(control_type="Text")
-                        if t.element_info.name
-                    ]
-                    # '지금 재시작 하시겠습니까?' 팝업이면 반드시 '취소' 클릭 (재부팅 방지!)
-                    if any("재시작" in t for t in win_texts):
-                        for btn in win.descendants(control_type="Button"):
-                            bname = (btn.element_info.name or "").strip()
-                            if bname in ("취소", "아니요", "아니오", "아니요(N)"):
-                                print(f">>> [알약 제거] 재시작 확인 팝업 -> '{bname}' 클릭")
-                                _click_uia_control(btn)
-                                time.sleep(0.5)
-                                break
-                        continue
+    while time.time() < deadline:
+        if not is_alyac_installed():
+            break
 
-                    # 보안 문자(CAPTCHA) 화면 감지 시 사용자 입력 대기 (빈 상태로 확인 클릭 방지)
-                    if "알약 제거하기" in title or any("보안 문자" in t for t in win_texts):
-                        if not captcha_notified:
-                            print(
-                                "\n>>> [사용자 입력 필요] '알약 제거하기' 창에 보안 문자를 입력하고 "
-                                "[확인] 버튼을 눌러주세요! (입력 완료까지 대기 중...)\n"
-                            )
-                            captcha_notified = True
-                        continue
-
-                    if any("취소" in t for t in win_texts):
-                        continue
-
-                    for btn in win.descendants(control_type="Button"):
-                        if _is_system_titlebar_button(btn):
-                            continue
-                        bname = (btn.element_info.name or "").strip()
-                        if not bname or not btn.is_enabled():
-                            continue
-                        if bname in ("취소", "아니요", "아니오", "닫기", "지금 다시 시작", "아니요(N)"):
-                            continue
-                        if any(k in bname for k in ("마침", "완료", "제거", "삭제", "다음", "예(Y)", "예", "확인")):
-                            print(f">>> [알약 제거 마법사] '{title}' -> {bname!r} 클릭")
-                            _click_uia_control(btn)
-                            time.sleep(0.8)
-                            break
-                except Exception:
+        for win in Desktop(backend="uia").windows():
+            try:
+                title = (win.window_text() or "").strip()
+                # 알약 메인 창('ALYac')은 제외하고 제거/삭제 관련 창만 대상으로 처리
+                if title in ("ALYac", "알약"):
                     continue
-            time.sleep(1.0)
+                if not (("알약" in title or "ALYac" in title) and ("제거" in title or "삭제" in title)):
+                    continue
+                if not win32gui.IsWindowVisible(win.handle):
+                    continue
+
+                # '알약 제거하기' 창이 다른 창 뒤에 가려지지 않도록 최상단 활성화
+                if win.handle not in brought_hwnds or win32gui.IsIconic(win.handle):
+                    bring_window_to_front(win.handle)
+                    brought_hwnds.add(win.handle)
+                    time.sleep(0.3)
+
+                win_texts = [
+                    (t.element_info.name or "").strip()
+                    for t in win.descendants(control_type="Text")
+                    if t.element_info.name
+                ]
+                edits = list(win.descendants(control_type="Edit"))
+
+                # 1) '지금 재시작 하시겠습니까?' 모달 감지 시 반드시 '취소' 클릭 (재부팅 방지!)
+                is_reboot_modal = any("재시작" in t for t in win_texts)
+                if not is_reboot_modal and title == "알약 제거하기" and len(edits) == 0:
+                    # owner-drawn 재시작 모달(Edit 없음 + 하단 버튼 2개) 판별
+                    action_btns = []
+                    for b in win.descendants(control_type="Button"):
+                        r = b.rectangle()
+                        if r.width() >= 45 and r.height() >= 25:
+                            action_btns.append((r.left, b))
+                    action_btns.sort(key=lambda x: x[0])
+                    if len(action_btns) >= 2:
+                        cancel_btn = action_btns[-1][1]
+                        print(">>> [알약 제거] 재시작 확인 모달(owner-drawn) -> 우측 '취소' 클릭")
+                        win32gui.PostMessage(cancel_btn.handle, win32con.BM_CLICK, 0, 0)
+                        time.sleep(0.6)
+                        continue
+
+                if is_reboot_modal:
+                    clicked_cancel = False
+                    for btn in win.descendants(control_type="Button"):
+                        bname = (btn.element_info.name or "").strip()
+                        if bname in ("취소", "아니요", "아니오", "아니요(N)"):
+                            print(f">>> [알약 제거] 재시작 확인 팝업 -> '{bname}' 클릭")
+                            _click_uia_control(btn)
+                            time.sleep(0.5)
+                            clicked_cancel = True
+                            break
+                    if not clicked_cancel:
+                        action_btns = []
+                        for b in win.descendants(control_type="Button"):
+                            r = b.rectangle()
+                            if r.width() >= 45 and r.height() >= 25:
+                                action_btns.append((r.left, b))
+                        action_btns.sort(key=lambda x: x[0])
+                        if len(action_btns) >= 2:
+                            print(">>> [알약 제거] 재시작 확인 팝업 -> 우측 '취소' 클릭(BM_CLICK)")
+                            win32gui.PostMessage(action_btns[-1][1].handle, win32con.BM_CLICK, 0, 0)
+                            time.sleep(0.6)
+                    continue
+
+                # 2) 보안 문자(CAPTCHA) 화면 감지 시 창을 전면으로 올리고 사용자 입력 대기
+                if (title == "알약 제거하기" and len(edits) > 0) or any("보안 문자" in t for t in win_texts):
+                    if not captcha_notified:
+                        bring_window_to_front(win.handle)
+                        print(
+                            "\n>>> [사용자 입력 필요] '알약 제거하기' 창에 보안 문자를 입력하고 "
+                            "[확인] 버튼을 눌러주세요! (입력 완료까지 대기 중...)\n"
+                        )
+                        captcha_notified = True
+                    continue
+
+                if any("취소" in t for t in win_texts):
+                    continue
+
+                # 3) 일반 제거 마법사 진행/완료 버튼 클릭
+                for btn in win.descendants(control_type="Button"):
+                    if _is_system_titlebar_button(btn):
+                        continue
+                    bname = (btn.element_info.name or "").strip()
+                    if not bname or not btn.is_enabled():
+                        continue
+                    if bname in ("취소", "아니요", "아니오", "닫기", "지금 다시 시작", "아니요(N)"):
+                        continue
+                    if any(k in bname for k in ("마침", "완료", "제거", "삭제", "다음", "예(Y)", "예", "확인")):
+                        print(f">>> [알약 제거 마법사] '{title}' -> {bname!r} 클릭")
+                        _click_uia_control(btn)
+                        time.sleep(0.8)
+                        break
+            except Exception:
+                continue
+
+        if proc is not None and proc.poll() is not None and not is_alyac_installed():
+            break
+        time.sleep(0.8)
+
     wait_for_av_state(ALYAC_NAME, None, timeout=60.0)
     # 제거 완료 후 뜨는 '알약 제거하기 (지금 재시작 하시겠습니까?)' 모달은 owner-drawn(name='')이므로
     # 하단 우측 '취소' 버튼(약 72x39)을 BM_CLICK으로 눌러 재부팅 방지 및 창 정리
-    import win32con
-    import win32gui
-
     reboot_deadline = time.time() + 10.0
     while time.time() < reboot_deadline:
         found_modal = False
@@ -1397,6 +1569,7 @@ def set_alyac_realtime(enabled: bool, timeout: float = 25.0) -> None:
     expected_str = "ON" if enabled else "OFF"
     if find_av_state(ALYAC_NAME) == expected_str:
         print(f">>> [{ALYAC_NAME}] 이미 실시간 감시 {expected_str} 상태 -> 스킵")
+        close_alyac_main_window()
         return
 
     alyac_exes = (
@@ -1543,7 +1716,4 @@ def set_alyac_realtime(enabled: bool, timeout: float = 25.0) -> None:
         wait_for_av_state(ALYAC_NAME, expected_str, timeout=5.0)
     finally:
         # 트레이 아이콘은 유지하면서 조작이 끝난 알약 메인 창은 항상 닫아 화면 정리
-        try:
-            win.close()
-        except Exception:
-            pass
+        close_alyac_main_window()
