@@ -25,6 +25,7 @@ interface UseRunStreamResult {
   selectRun: (runId: string) => Promise<void>
   startPresetRun: (payload: StartRunPayload) => Promise<void>
   runSingleCase: (tc: TestCaseState) => Promise<void>
+  runCasesBatch: (nodeids: string[], title: string, domain: string) => Promise<void>
   retryFailedRun: (runId: string) => Promise<void>
   resumeRun: (runId: string) => Promise<void>
   stopActiveRun: () => Promise<void>
@@ -394,6 +395,20 @@ export function useRunStream(): UseRunStreamResult {
     [run?.run_id, startPresetRun],
   )
 
+  const runCasesBatch = useCallback(
+    async (nodeids: string[], title: string, domain: string) => {
+      if (nodeids.length === 0) return
+      await startPresetRun({
+        target: domain || 'custom',
+        nodeids,
+        title,
+        run_id: run?.run_id ?? null,
+        accumulate: Boolean(run?.run_id),
+      })
+    },
+    [run?.run_id, startPresetRun],
+  )
+
   const retryFailedRun = useCallback(
     async (runId: string) => {
       setError(null)
@@ -500,6 +515,7 @@ export function useRunStream(): UseRunStreamResult {
     selectRun,
     startPresetRun,
     runSingleCase,
+    runCasesBatch,
     retryFailedRun,
     resumeRun,
     stopActiveRun,

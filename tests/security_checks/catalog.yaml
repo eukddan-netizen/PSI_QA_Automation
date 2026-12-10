@@ -15,7 +15,33 @@ checks:
     ui_keyword: "바이러스 백신 설치 및 실행"
     tier: B
     tier_reason: "V3 Lite, 알약 등 외부 백신 설치·실시간 감시 제어 및 Windows 보안 모달/서버 백신 지정 정책 연동이 필요함"
-    status: skeleton
+    status: implemented
+    subgroups:
+      - id: check01_defender
+        file: test_01_defender.py
+        marker: check01_defender
+        title: "1. Defender 단독"
+        description: "Windows Defender 단독 실시간 감시 ON/OFF·조치·재점검 (28_0001~28_0004)"
+      - id: check01_server
+        file: test_02_server_policy.py
+        marker: check01_server
+        title: "2. 서버 정책 (미존재/차단)"
+        description: "서버 백신 관리 정책 등록·차단·해제 및 점수 연동 (28_0024, 28_0027~28_0029)"
+      - id: check01_alyac
+        file: test_03_alyac.py
+        marker: check01_alyac
+        title: "3. 알약 단독"
+        description: "알약 단독 실시간 감시·Defender 폴백 분기①②·서버 정책 우회 방지 (28_0009~28_0015, 28_0025)"
+      - id: check01_multi
+        file: test_04_multi_antivirus.py
+        marker: check01_multi
+        title: "4. 복수 백신 (V3+알약)"
+        description: "V3+알약 공존 조합(O,O/O,X/X,O/X,X)·서버 단일/복수 정책 (28_0016~28_0023, 28_0026)"
+      - id: check01_v3
+        file: test_05_v3_lite.py
+        marker: check01_v3
+        title: "5. V3 Lite 단독"
+        description: "V3 Lite 단독 실시간 감시·조치·서버 알약 지정 시 V3 차단 (28_0005~28_0008, 28_0030)"
 
   - id: 2
     marker: check02

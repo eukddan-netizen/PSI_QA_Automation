@@ -25,6 +25,7 @@ interface TestTreePanelProps {
   onChangeStatusFilter: (f: 'all' | 'failed' | 'running' | 'passed') => void
   onSelectCase: (catKey: string, nodeid: string) => void
   onRunSingleCase: (tc: TestCaseState) => Promise<void> | void
+  onRunCasesBatch?: (nodeids: string[], title: string, domain: string) => Promise<void> | void
   onRefreshCatalog?: () => void
 }
 
@@ -42,12 +43,14 @@ export function TestTreePanel({
   onChangeStatusFilter,
   onSelectCase,
   onRunSingleCase,
+  onRunCasesBatch,
   onRefreshCatalog,
 }: TestTreePanelProps) {
   const [query, setQuery] = useState('')
   const [expandedDomains, setExpandedDomains] = useState<Set<string>>(() => new Set())
   const [expandedCats, setExpandedCats] = useState<Set<string>>(() => new Set())
-  const [launchingNodeId, setLaunchingNodeId] = useState<string | null>(null)
+  const [expandedSubcats, setExpandedSubcats] = useState<Set<string>>(() => new Set())
+  const [launchingKey, setLaunchingKey] = useState<string | null>(null)
   const [hoverTooltip, setHoverTooltip] = useState<{
     text: string
     subtext?: string
@@ -90,12 +93,22 @@ export function TestTreePanel({
   const hideTooltip = () => setHoverTooltip(null)
 
   const handleRunSingle = async (tc: TestCaseState) => {
-    if (isRunning || launchingNodeId) return
-    setLaunchingNodeId(tc.nodeid)
+    if (isRunning || launchingKey) return
+    setLaunchingKey(tc.nodeid)
     try {
       await onRunSingleCase(tc)
     } finally {
-      setLaunchingNodeId(null)
+      setLaunchingKey(null)
+    }
+  }
+
+  const handleRunBatch = async (key: string, nodeids: string[], title: string, domain: string) => {
+    if (!onRunCasesBatch || isRunning || launchingKey || nodeids.length === 0) return
+    setLaunchingKey(key)
+    try {
+      await onRunCasesBatch(nodeids, title, domain)
+    } finally {
+      setLaunchingKey(null)
     }
   }
 
@@ -126,10 +139,12 @@ export function TestTreePanel({
         initExpandedCatalogRef.current = domains.length > 0
         setExpandedDomains(new Set(domains.map((d) => d.domain)))
         setExpandedCats(new Set())
+        setExpandedSubcats(new Set())
       } else {
         initExpandedCatalogRef.current = false
         setExpandedDomains(new Set())
         setExpandedCats(new Set())
+        setExpandedSubcats(new Set())
       }
     } else if (isNewBatchOnSameRun) {
       lastBatchSeqRef.current = runBatchSeq
@@ -151,6 +166,7 @@ export function TestTreePanel({
       autoClosedDomainsRef.current = new Set()
       setExpandedDomains(new Set())
       setExpandedCats(new Set())
+      setExpandedSubcats(new Set())
     } else {
       lastBatchSeqRef.current = runBatchSeq
       prevRunStatusRef.current = runStatus
@@ -261,28 +277,47 @@ export function TestTreePanel({
         return next
       })
     }
+
+    const runningSubKeys = domains.flatMap((d) =>
+      d.categories.flatMap((c) => c.subcategories.filter((s) => s.running > 0).map((s) => s.key)),
+    )
+    if (runningSubKeys.length > 0) {
+      setExpandedSubcats((prev) => {
+        const next = new Set(prev)
+        runningSubKeys.forEach((k) => next.add(k))
+        return next
+      })
+    }
   }, [runId, runStatus, runBatchSeq, domains])
 
   const filteredDomains = useMemo(() => {
     const q = query.trim().toLowerCase()
+    const matchesCase = (tc: TestCaseState, catTitle: string) => {
+      if (statusFilter === 'failed' && tc.status !== 'failed' && tc.status !== 'error') return false
+      if (statusFilter === 'running' && tc.status !== 'running') return false
+      if (statusFilter === 'passed' && tc.status !== 'passed') return false
+      if (!q) return true
+      return (
+        (tc.tc_id?.toLowerCase().includes(q) ?? false) ||
+        tc.id.toLowerCase().includes(q) ||
+        tc.title.toLowerCase().includes(q) ||
+        catTitle.toLowerCase().includes(q) ||
+        (tc.subcategory_title?.toLowerCase().includes(q) ?? false)
+      )
+    }
+
     return domains
       .map((dom) => {
         const categories = dom.categories
           .map((cat) => {
-            const cases = cat.cases.filter((tc) => {
-              if (statusFilter === 'failed' && tc.status !== 'failed' && tc.status !== 'error') return false
-              if (statusFilter === 'running' && tc.status !== 'running') return false
-              if (statusFilter === 'passed' && tc.status !== 'passed') return false
-              if (!q) return true
-              return (
-                (tc.tc_id?.toLowerCase().includes(q) ?? false) ||
-                tc.id.toLowerCase().includes(q) ||
-                tc.title.toLowerCase().includes(q) ||
-                cat.title.toLowerCase().includes(q) ||
-                (tc.subcategory_title?.toLowerCase().includes(q) ?? false)
-              )
-            })
-            return { ...cat, cases }
+            const cases = cat.cases.filter((tc) => matchesCase(tc, cat.title))
+            const subcategories = cat.subcategories
+              .map((sub) => ({
+                ...sub,
+                cases: sub.cases.filter((tc) => matchesCase(tc, cat.title)),
+              }))
+              .filter((sub) => sub.cases.length > 0)
+            return { ...cat, cases, subcategories }
           })
           .filter((cat) => cat.cases.length > 0)
         return { ...dom, categories }
@@ -306,6 +341,119 @@ export function TestTreePanel({
       else next.add(key)
       return next
     })
+  }
+
+  const toggleSubcat = (key: string) => {
+    setExpandedSubcats((s) => {
+      const next = new Set(s)
+      if (next.has(key)) next.delete(key)
+      else next.add(key)
+      return next
+    })
+  }
+
+  const renderCaseRow = (catKey: string, tc: TestCaseState) => {
+    const isActive = tc.nodeid === activeNodeId
+    const inCurrentRun = runCaseNodeIds.has(tc.nodeid)
+    const isFailure = tc.status === 'failed' || tc.status === 'error'
+    const isLaunchingThis = launchingKey === tc.nodeid
+    const fullLabel = `${tc.tc_id ? `[${tc.tc_id}] ` : ''}${tc.title}`
+    return (
+      <div
+        key={tc.nodeid}
+        className="group flex w-full items-center gap-1 rounded px-1.5 py-1 transition-colors hover:bg-[var(--bg-hover)]"
+        style={{
+          backgroundColor: isActive ? 'var(--accent-bg)' : undefined,
+        }}
+      >
+        <button
+          type="button"
+          onClick={() => {
+            if (inCurrentRun) {
+              onSelectCase(catKey, tc.nodeid)
+            }
+          }}
+          onMouseEnter={(e) =>
+            showTruncatedTooltip(
+              e,
+              fullLabel,
+              inCurrentRun ? tc.id : `${tc.id} · 우측 ▶ 버튼으로 개별 실행`,
+            )
+          }
+          onMouseLeave={hideTooltip}
+          className={`flex min-w-0 flex-1 items-center gap-1.5 text-left ${inCurrentRun ? 'cursor-pointer' : 'cursor-default'}`}
+          style={{
+            color: isActive ? 'var(--accent-primary)' : 'var(--text-secondary)',
+          }}
+        >
+          <StatusDot status={tc.status} />
+          <span data-trunc-label className="truncate text-[11.5px]">
+            {tc.tc_id ? <span className="font-mono-code mr-1 opacity-70">{tc.tc_id}</span> : null}
+            {tc.title}
+          </span>
+        </button>
+
+        {inCurrentRun &&
+          tc.status === 'running' &&
+          (() => {
+            const liveSec = getElapsedSeconds(tc.started_at, nowMs)
+            if (liveSec === null) return null
+            return (
+              <span
+                className="font-mono-code tabular-nums shrink-0 text-[10px] font-medium"
+                style={{ color: 'var(--status-run)' }}
+              >
+                {formatElapsedDuration(liveSec)}
+              </span>
+            )
+          })()}
+
+        {inCurrentRun &&
+          tc.duration != null &&
+          tc.status !== 'running' &&
+          tc.status !== 'pending' && (
+            <span
+              className="font-mono-code tabular-nums shrink-0 text-[10px]"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              {tc.duration >= 60 ? formatDuration(tc.duration) : `${tc.duration.toFixed(1)}초`}
+            </span>
+          )}
+
+        <button
+          type="button"
+          disabled={isRunning || launchingKey !== null}
+          onClick={(e) => {
+            e.stopPropagation()
+            void handleRunSingle(tc)
+          }}
+          title={
+            isRunning
+              ? '다른 테스트가 실행 중입니다'
+              : isFailure
+                ? '이 실패 항목만 다시 실행'
+                : inCurrentRun
+                  ? '이 테스트 항목만 다시 실행'
+                  : '이 테스트 항목만 개별 실행'
+          }
+          aria-label={`${tc.tc_id || tc.title} 개별 실행`}
+          className="flex h-5 w-5 shrink-0 items-center justify-center rounded border transition-all disabled:cursor-not-allowed disabled:opacity-30 cursor-pointer opacity-75 group-hover:opacity-100"
+          style={{
+            backgroundColor: isFailure ? 'var(--status-fail-bg)' : 'var(--bg-surface)',
+            borderColor: isFailure ? 'var(--status-fail-border)' : 'var(--border-subtle)',
+            color: isFailure ? 'var(--status-fail)' : 'var(--accent-primary)',
+          }}
+        >
+          {isLaunchingThis ? (
+            <Loader2 className="h-2.5 w-2.5 animate-spin" />
+          ) : isFailure ? (
+            <RotateCw className="h-2.5 w-2.5" />
+          ) : (
+            <Play className="h-2.5 w-2.5 fill-current" />
+          )}
+        </button>
+      </div>
+    )
   }
 
   const forceExpandForFilter = query.trim().length > 0 || statusFilter !== 'all'
@@ -444,143 +592,174 @@ export function TestTreePanel({
                   <div className="mt-0.5 space-y-1 pl-2">
                     {dom.categories.map((cat) => {
                       const catExpanded = forceExpandForFilter || expandedCats.has(cat.key)
+                      const catNodeIds = cat.cases.map((c) => c.nodeid)
+                      const isLaunchingCat = launchingKey === cat.key
+                      const hasSubcats = cat.subcategories.length > 0
+                      const looseCases = hasSubcats
+                        ? cat.cases.filter((c) => !c.subcategory_id)
+                        : cat.cases
                       return (
                         <div key={cat.key}>
-                          {/* Level 2: 중분류 */}
-                          <button
-                            type="button"
-                            onClick={() => toggleCat(cat.key)}
-                            onMouseEnter={(e) => showTruncatedTooltip(e, cat.title)}
-                            onMouseLeave={hideTooltip}
-                            className="flex w-full items-center justify-between rounded px-1.5 py-1 text-left transition-colors cursor-pointer"
-                            style={{ color: 'var(--text-secondary)' }}
-                          >
-                            <span className="flex items-center gap-1.5 truncate">
-                              {catExpanded ? (
-                                <ChevronDown className="h-3 w-3 shrink-0" />
-                              ) : (
-                                <ChevronRight className="h-3 w-3 shrink-0" />
-                              )}
-                              <StatusDot status={cat.status} />
-                              <span data-trunc-label className="truncate font-medium">{cat.title}</span>
-                            </span>
-                            <CategoryMiniCounter
-                              hasRun={Boolean(runId)}
-                              passed={cat.passed}
-                              failed={cat.failed}
-                              total={cat.total}
-                              status={cat.status}
-                            />
-                          </button>
+                          {/* Level 2: 중분류 (보안점검 1~53번 / app_checks 카테고리) */}
+                          <div className="group flex w-full items-center gap-1 rounded px-1.5 py-1 transition-colors hover:bg-[var(--bg-hover)]">
+                            <button
+                              type="button"
+                              onClick={() => toggleCat(cat.key)}
+                              onMouseEnter={(e) => showTruncatedTooltip(e, cat.title)}
+                              onMouseLeave={hideTooltip}
+                              className="flex min-w-0 flex-1 items-center justify-between text-left transition-colors cursor-pointer"
+                              style={{ color: 'var(--text-secondary)' }}
+                            >
+                              <span className="flex items-center gap-1.5 truncate">
+                                {catExpanded ? (
+                                  <ChevronDown className="h-3 w-3 shrink-0" />
+                                ) : (
+                                  <ChevronRight className="h-3 w-3 shrink-0" />
+                                )}
+                                <StatusDot status={cat.status} />
+                                <span data-trunc-label className="truncate font-medium">
+                                  {cat.title}
+                                </span>
+                              </span>
+                              <CategoryMiniCounter
+                                hasRun={Boolean(runId)}
+                                passed={cat.passed}
+                                failed={cat.failed}
+                                total={cat.total}
+                                status={cat.status}
+                              />
+                            </button>
+
+                            {onRunCasesBatch && (
+                              <button
+                                type="button"
+                                disabled={isRunning || launchingKey !== null || catNodeIds.length === 0}
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  void handleRunBatch(cat.key, catNodeIds, cat.title, dom.domain)
+                                }}
+                                title={
+                                  isRunning
+                                    ? '다른 테스트가 실행 중입니다'
+                                    : `${cat.title} 전체 실행 (${catNodeIds.length}건)`
+                                }
+                                aria-label={`${cat.title} 전체 실행`}
+                                className="flex h-5 w-5 shrink-0 items-center justify-center rounded border transition-all disabled:cursor-not-allowed disabled:opacity-30 cursor-pointer opacity-60 group-hover:opacity-100"
+                                style={{
+                                  backgroundColor: 'var(--bg-surface)',
+                                  borderColor: 'var(--border-subtle)',
+                                  color: 'var(--accent-primary)',
+                                }}
+                              >
+                                {isLaunchingCat ? (
+                                  <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                                ) : (
+                                  <Play className="h-2.5 w-2.5 fill-current" />
+                                )}
+                              </button>
+                            )}
+                          </div>
 
                           {catExpanded && (
                             <div
                               className="ml-3 mt-0.5 space-y-0.5 border-l pl-2"
                               style={{ borderColor: 'var(--border-subtle)' }}
                             >
-                              {cat.cases.map((tc) => {
-                                const isActive = tc.nodeid === activeNodeId
-                                const inCurrentRun = runCaseNodeIds.has(tc.nodeid)
-                                const isFailure = tc.status === 'failed' || tc.status === 'error'
-                                const isLaunchingThis = launchingNodeId === tc.nodeid
-                                const fullLabel = `${tc.tc_id ? `[${tc.tc_id}] ` : ''}${tc.title}`
-                                return (
-                                  <div
-                                    key={tc.nodeid}
-                                    className="group flex w-full items-center gap-1 rounded px-1.5 py-1 transition-colors hover:bg-[var(--bg-hover)]"
-                                    style={{
-                                      backgroundColor: isActive ? 'var(--accent-bg)' : undefined,
-                                    }}
-                                  >
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        if (inCurrentRun) {
-                                          onSelectCase(cat.key, tc.nodeid)
-                                        }
-                                      }}
-                                      onMouseEnter={(e) =>
-                                        showTruncatedTooltip(
-                                          e,
-                                          fullLabel,
-                                          inCurrentRun ? tc.id : `${tc.id} · 우측 ▶ 버튼으로 개별 실행`,
-                                        )
-                                      }
-                                      onMouseLeave={hideTooltip}
-                                      className={`flex min-w-0 flex-1 items-center gap-1.5 text-left ${inCurrentRun ? 'cursor-pointer' : 'cursor-default'}`}
-                                      style={{
-                                        color: isActive ? 'var(--accent-primary)' : 'var(--text-secondary)',
-                                      }}
-                                    >
-                                      <StatusDot status={tc.status} />
-                                      <span data-trunc-label className="truncate text-[11.5px]">
-                                        {tc.tc_id ? (
-                                          <span className="font-mono-code mr-1 opacity-70">{tc.tc_id}</span>
-                                        ) : null}
-                                        {tc.title}
-                                      </span>
-                                    </button>
-
-                                    {inCurrentRun && tc.status === 'running' && (() => {
-                                      const liveSec = getElapsedSeconds(tc.started_at, nowMs)
-                                      if (liveSec === null) return null
-                                      return (
-                                        <span
-                                          className="font-mono-code tabular-nums shrink-0 text-[10px] font-medium"
-                                          style={{ color: 'var(--status-run)' }}
+                              {hasSubcats &&
+                                cat.subcategories.map((sub) => {
+                                  const subExpanded =
+                                    forceExpandForFilter || expandedSubcats.has(sub.key)
+                                  const subNodeIds = sub.cases.map((c) => c.nodeid)
+                                  const isLaunchingSub = launchingKey === sub.key
+                                  return (
+                                    <div key={sub.key} className="py-0.5">
+                                      {/* Level 3: 소분류 (예: 1번 항목 하위의 세부 그룹) */}
+                                      <div className="group flex w-full items-center gap-1 rounded px-1.5 py-1 transition-colors hover:bg-[var(--bg-hover)]">
+                                        <button
+                                          type="button"
+                                          onClick={() => toggleSubcat(sub.key)}
+                                          onMouseEnter={(e) =>
+                                            showTruncatedTooltip(e, `${cat.title} › ${sub.title}`)
+                                          }
+                                          onMouseLeave={hideTooltip}
+                                          className="flex min-w-0 flex-1 items-center justify-between text-left transition-colors cursor-pointer"
+                                          style={{ color: 'var(--text-secondary)' }}
                                         >
-                                          {formatElapsedDuration(liveSec)}
-                                        </span>
-                                      )
-                                    })()}
+                                          <span className="flex items-center gap-1.5 truncate">
+                                            {subExpanded ? (
+                                              <ChevronDown className="h-3 w-3 shrink-0 opacity-75" />
+                                            ) : (
+                                              <ChevronRight className="h-3 w-3 shrink-0 opacity-75" />
+                                            )}
+                                            <StatusDot status={sub.status} />
+                                            <span
+                                              data-trunc-label
+                                              className="truncate text-[11.5px] font-medium"
+                                            >
+                                              {sub.title}
+                                            </span>
+                                          </span>
+                                          <CategoryMiniCounter
+                                            hasRun={Boolean(runId)}
+                                            passed={sub.passed}
+                                            failed={sub.failed}
+                                            total={sub.total}
+                                            status={sub.status}
+                                          />
+                                        </button>
 
-                                    {inCurrentRun &&
-                                      tc.duration != null &&
-                                      tc.status !== 'running' &&
-                                      tc.status !== 'pending' && (
-                                        <span
-                                          className="font-mono-code tabular-nums shrink-0 text-[10px]"
-                                          style={{ color: 'var(--text-muted)' }}
+                                        {onRunCasesBatch && (
+                                          <button
+                                            type="button"
+                                            disabled={
+                                              isRunning ||
+                                              launchingKey !== null ||
+                                              subNodeIds.length === 0
+                                            }
+                                            onClick={(e) => {
+                                              e.stopPropagation()
+                                              void handleRunBatch(
+                                                sub.key,
+                                                subNodeIds,
+                                                `${cat.title} › ${sub.title}`,
+                                                dom.domain,
+                                              )
+                                            }}
+                                            title={
+                                              isRunning
+                                                ? '다른 테스트가 실행 중입니다'
+                                                : `${sub.title} 그룹 실행 (${subNodeIds.length}건)`
+                                            }
+                                            aria-label={`${sub.title} 그룹 실행`}
+                                            className="flex h-5 w-5 shrink-0 items-center justify-center rounded border transition-all disabled:cursor-not-allowed disabled:opacity-30 cursor-pointer opacity-70 group-hover:opacity-100"
+                                            style={{
+                                              backgroundColor: 'var(--bg-surface)',
+                                              borderColor: 'var(--border-subtle)',
+                                              color: 'var(--accent-primary)',
+                                            }}
+                                          >
+                                            {isLaunchingSub ? (
+                                              <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                                            ) : (
+                                              <Play className="h-2.5 w-2.5 fill-current" />
+                                            )}
+                                          </button>
+                                        )}
+                                      </div>
+
+                                      {subExpanded && (
+                                        <div
+                                          className="ml-3 mt-0.5 space-y-0.5 border-l pl-2"
+                                          style={{ borderColor: 'var(--border-subtle)' }}
                                         >
-                                          {tc.duration >= 60 ? formatDuration(tc.duration) : `${tc.duration.toFixed(1)}초`}
-                                        </span>
+                                          {sub.cases.map((tc) => renderCaseRow(cat.key, tc))}
+                                        </div>
                                       )}
+                                    </div>
+                                  )
+                                })}
 
-                                    <button
-                                      type="button"
-                                      disabled={isRunning || launchingNodeId !== null}
-                                      onClick={(e) => {
-                                        e.stopPropagation()
-                                        void handleRunSingle(tc)
-                                      }}
-                                      title={
-                                        isRunning
-                                          ? '다른 테스트가 실행 중입니다'
-                                          : isFailure
-                                            ? '이 실패 항목만 다시 실행'
-                                            : inCurrentRun
-                                              ? '이 테스트 항목만 다시 실행'
-                                              : '이 테스트 항목만 개별 실행'
-                                      }
-                                      aria-label={`${tc.tc_id || tc.title} 개별 실행`}
-                                      className="flex h-5 w-5 shrink-0 items-center justify-center rounded border transition-all disabled:cursor-not-allowed disabled:opacity-30 cursor-pointer opacity-75 group-hover:opacity-100"
-                                      style={{
-                                        backgroundColor: isFailure ? 'var(--status-fail-bg)' : 'var(--bg-surface)',
-                                        borderColor: isFailure ? 'var(--status-fail-border)' : 'var(--border-subtle)',
-                                        color: isFailure ? 'var(--status-fail)' : 'var(--accent-primary)',
-                                      }}
-                                    >
-                                      {isLaunchingThis ? (
-                                        <Loader2 className="h-2.5 w-2.5 animate-spin" />
-                                      ) : isFailure ? (
-                                        <RotateCw className="h-2.5 w-2.5" />
-                                      ) : (
-                                        <Play className="h-2.5 w-2.5 fill-current" />
-                                      )}
-                                    </button>
-                                  </div>
-                                )
-                              })}
+                              {looseCases.map((tc) => renderCaseRow(cat.key, tc))}
                             </div>
                           )}
                         </div>

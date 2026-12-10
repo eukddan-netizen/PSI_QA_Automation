@@ -45,7 +45,11 @@ class CatalogRegistry:
 
         if SECURITY_CATALOG_PATH.exists():
             data = yaml.safe_load(SECURITY_CATALOG_PATH.read_text(encoding="utf-8")) or {}
-            self.security_checks = data.get("checks", [])
+            raw_checks = data.get("checks", [])
+            self.security_checks = sorted(
+                raw_checks,
+                key=lambda c: int(c.get("id", 9999)) if str(c.get("id", "")).isdigit() else 9999,
+            )
             for chk in self.security_checks:
                 folder = str(chk.get("folder", "")).strip()
                 if folder:
@@ -72,29 +76,41 @@ class CatalogRegistry:
                     description=cat.get("description", ""),
                 )
             )
-        presets.extend(
-            [
+        for chk in self.security_checks:
+            chk_num = chk.get("id")
+            chk_id = f"check_{int(chk_num):02d}" if isinstance(chk_num, int) else str(chk.get("folder", ""))
+            chk_marker = chk.get("marker") or chk_id.replace("_", "")
+            presets.append(
                 CatalogTargetPreset(
-                    id="sec_pilot",
-                    label="보안점검 시범 (7, 14, 45번)",
+                    id=chk_id,
+                    label=str(chk.get("title") or chk.get("folder") or chk_id),
                     domain="security_checks",
-                    markers="check07 or check14 or check45",
-                    description="시범 구현된 주요 보안점검 3종 실행",
-                ),
-                CatalogTargetPreset(
-                    id="sec_tier_a",
-                    label="보안점검 Tier A 전체",
-                    domain="security_checks",
-                    markers="tier_a",
-                    description="OS 기본 설정만으로 자동화 가능한 Tier A 전체",
-                ),
-                CatalogTargetPreset(
-                    id="all",
-                    label="전체 테스트 (app + security)",
-                    domain="all",
-                    description="수집된 전체 QA 자동화 테스트 실행",
-                ),
-            ]
+                    markers=chk_marker,
+                    description=str(chk.get("tier_reason") or ""),
+                )
+            )
+            for sg in chk.get("subgroups") or []:
+                sg_id = str(sg.get("id") or "").strip()
+                if not sg_id:
+                    continue
+                presets.append(
+                    CatalogTargetPreset(
+                        id=sg_id,
+                        label=str(sg.get("title") or sg_id),
+                        domain="security_checks",
+                        parent_id=chk_id,
+                        markers=sg.get("marker") or sg_id,
+                        description=str(sg.get("description") or ""),
+                    )
+                )
+
+        presets.append(
+            CatalogTargetPreset(
+                id="all",
+                label="전체 테스트 (app + security)",
+                domain="all",
+                description="수집된 전체 QA 자동화 테스트 실행",
+            )
         )
 
         return {
@@ -183,26 +199,57 @@ class CatalogRegistry:
         if len(parts) >= 3 and parts[0] == "tests" and parts[1] == "security_checks":
             chk_folder = parts[2]
             chk_meta = self._sec_folder_map.get(chk_folder, {})
-            tier = chk_meta.get("tier")
-            tier_group_id = f"tier_{str(tier).lower()}" if tier else "security_other"
-            tier_group_title = f"Tier {tier} 보안점검" if tier else "기타 보안점검"
             chk_num = chk_meta.get("id")
+            if not isinstance(chk_num, int):
+                num_str = _leading_num(chk_folder)
+                chk_num = int(num_str) if num_str and num_str.isdigit() else None
+
             chk_id = f"check_{chk_num:02d}" if isinstance(chk_num, int) else chk_folder
-            chk_title = chk_meta.get("title") or chk_folder
+            chk_title = str(chk_meta.get("title") or chk_folder)
+
+            sub_id: str | None = None
+            sub_title: str | None = None
+            sub_code: str | None = None
+            file_name = parts[3] if len(parts) >= 4 else ""
+
+            subgroups = chk_meta.get("subgroups") or []
+            if file_name and subgroups:
+                for idx, sg in enumerate(subgroups, start=1):
+                    if str(sg.get("file", "")).strip() == file_name:
+                        sg_key = str(sg.get("id") or f"sub_{idx:02d}")
+                        sub_id = f"{idx:02d}_{sg_key}"
+                        sub_title = str(sg.get("title") or sg_key)
+                        sub_code = f"{idx:02d}"
+                        break
+
+            # Fallback for multi-file security checks not explicitly listed in subgroups
+            if sub_id is None and file_name and re.match(r"^test_\d+_.+\.py$", file_name):
+                stem = file_name[:-3]  # drop .py
+                m_sub = re.match(r"^test_(\d+)_(.+)$", stem)
+                if m_sub:
+                    sub_num_int = int(m_sub.group(1))
+                    sub_slug = m_sub.group(2).replace("_", " ").strip()
+                    sub_id = f"{sub_num_int:02d}_{stem}"
+                    sub_title = f"{sub_num_int}. {sub_slug}"
+                    sub_code = f"{sub_num_int:02d}"
 
             if not tc_id:
                 chk_code = f"{chk_num:02d}" if isinstance(chk_num, int) else (_leading_num(chk_folder) or "00")
                 seq_match = re.match(r"^test_(\d+)_", func_name)
-                seq_code = f"{int(seq_match.group(1)) * 10:03d}" if seq_match else "010"
-                tc_id = f"SEC-{chk_code}-{seq_code}"
+                if seq_match:
+                    raw_seq = seq_match.group(1)
+                    seq_code = raw_seq.zfill(3) if len(raw_seq) >= 3 else f"{int(raw_seq) * 10:03d}"
+                else:
+                    seq_code = "010"
+                tc_id = f"SEC-{chk_code}-{sub_code}-{seq_code}" if sub_code else f"SEC-{chk_code}-{seq_code}"
 
             return {
                 "domain": "security_checks",
                 "domain_title": "security_checks (보안점검 항목)",
-                "category_id": tier_group_id,
-                "category_title": tier_group_title,
-                "subcategory_id": chk_id,
-                "subcategory_title": chk_title,
+                "category_id": chk_id,
+                "category_title": chk_title,
+                "subcategory_id": sub_id,
+                "subcategory_title": sub_title,
                 "tc_id": f"{tc_id}{param_suffix}".strip(),
                 "id": f"{func_name}{param_suffix}".strip(),
                 "title": f"{clean_title}{param_suffix}".strip(),

@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -16,6 +17,14 @@ from dashboard.catalog_loader import catalog_registry
 from dashboard.config import PROJECT_ROOT, VENV_PYTHON_PATH
 
 _DOMAIN_ORDER = {"app_checks": 0, "security_checks": 1, "other": 2}
+_NAT_SPLIT_RE = re.compile(r"(\d+)")
+
+
+def _natural_key(value: str | None) -> tuple[tuple[int, int | str], ...]:
+    if not value:
+        return ()
+    parts = _NAT_SPLIT_RE.split(value)
+    return tuple((0, int(p)) if p.isdigit() else (1, p.lower()) for p in parts if p)
 
 
 class _CatalogCollectPlugin:
@@ -64,8 +73,8 @@ class _CatalogCollectPlugin:
         raw.sort(
             key=lambda pair: (
                 _DOMAIN_ORDER.get(pair[1]["domain"], 99),
-                pair[1]["category_id"] or "",
-                pair[1]["subcategory_id"] or "",
+                _natural_key(pair[1]["category_id"]),
+                _natural_key(pair[1]["subcategory_id"]),
                 pair[0],
             )
         )

@@ -38,6 +38,7 @@ export function App() {
     selectRun,
     startPresetRun,
     runSingleCase,
+    runCasesBatch,
     retryFailedRun,
     resumeRun,
     stopActiveRun,
@@ -83,6 +84,14 @@ export function App() {
       await runSingleCase(tc)
     },
     [ensureNotificationPermission, runSingleCase],
+  )
+
+  const handleRunCasesBatch = useCallback(
+    async (nodeids: string[], title: string, domain: string) => {
+      void ensureNotificationPermission()
+      await runCasesBatch(nodeids, title, domain)
+    },
+    [ensureNotificationPermission, runCasesBatch],
   )
 
   const {
@@ -157,6 +166,7 @@ export function App() {
             onChangeStatusFilter={setStatusFilter}
             onSelectCase={focusCase}
             onRunSingleCase={handleRunSingleCase}
+            onRunCasesBatch={handleRunCasesBatch}
             onRefreshCatalog={() => void refreshCatalogCases()}
           />
           <ExecutionStream

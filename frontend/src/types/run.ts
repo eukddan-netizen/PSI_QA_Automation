@@ -83,6 +83,7 @@ export interface CatalogPreset {
   id: string
   label: string
   domain: string
+  parent_id?: string | null
   markers?: string | null
   paths: string[]
   description: string
@@ -105,6 +106,23 @@ export interface RunnerStatus {
   is_admin: boolean
 }
 
+export interface SubcategoryGroup {
+  key: string
+  domain: string
+  categoryId: string
+  subcategoryId: string
+  title: string
+  status: TestStatus
+  total: number
+  passed: number
+  failed: number
+  skipped: number
+  running: number
+  pending: number
+  duration: number
+  cases: TestCaseState[]
+}
+
 export interface CategoryGroup {
   key: string
   domain: string
@@ -119,6 +137,7 @@ export interface CategoryGroup {
   pending: number
   duration: number
   cases: TestCaseState[]
+  subcategories: SubcategoryGroup[]
 }
 
 export interface DomainGroup {
@@ -177,7 +196,13 @@ export function mergeCatalogWithRunCases(
 }
 
 export function buildHierarchyTree(cases: TestCaseState[], isRunActive = true): DomainGroup[] {
-  const domainMap = new Map<string, { title: string; catMap: Map<string, CategoryGroup> }>()
+  const domainMap = new Map<
+    string,
+    {
+      title: string
+      catMap: Map<string, CategoryGroup & { _subMap: Map<string, SubcategoryGroup> }>
+    }
+  >()
 
   for (const c of cases) {
     let dom = domainMap.get(c.domain)
@@ -203,6 +228,8 @@ export function buildHierarchyTree(cases: TestCaseState[], isRunActive = true): 
         pending: 0,
         duration: 0,
         cases: [],
+        subcategories: [],
+        _subMap: new Map(),
       }
       dom.catMap.set(catKey, cat)
     }
@@ -215,14 +242,64 @@ export function buildHierarchyTree(cases: TestCaseState[], isRunActive = true): 
     else if (c.status === 'running') cat.running += 1
     else cat.pending += 1
     cat.duration += c.duration ?? 0
+
+    if (c.subcategory_id) {
+      const subKey = `${catKey}::${c.subcategory_id}`
+      let sub = cat._subMap.get(subKey)
+      if (!sub) {
+        sub = {
+          key: subKey,
+          domain: c.domain,
+          categoryId: c.category_id,
+          subcategoryId: c.subcategory_id,
+          title: c.subcategory_title || c.subcategory_id,
+          status: 'pending',
+          total: 0,
+          passed: 0,
+          failed: 0,
+          skipped: 0,
+          running: 0,
+          pending: 0,
+          duration: 0,
+          cases: [],
+        }
+        cat._subMap.set(subKey, sub)
+      }
+      sub.cases.push(c)
+      sub.total += 1
+      if (c.status === 'passed') sub.passed += 1
+      else if (c.status === 'failed' || c.status === 'error') sub.failed += 1
+      else if (c.status === 'skipped') sub.skipped += 1
+      else if (c.status === 'running') sub.running += 1
+      else sub.pending += 1
+      sub.duration += c.duration ?? 0
+    }
   }
 
   const result: DomainGroup[] = []
   for (const [domain, domVal] of domainMap.entries()) {
-    const categories = Array.from(domVal.catMap.values()).map((cat) => ({
-      ...cat,
-      status: deriveAggregateStatus(cat.cases, isRunActive),
-    }))
+    const categories: CategoryGroup[] = Array.from(domVal.catMap.values()).map((cat) => {
+      const subcategories = Array.from(cat._subMap.values()).map((sub) => ({
+        ...sub,
+        status: deriveAggregateStatus(sub.cases, isRunActive),
+      }))
+      return {
+        key: cat.key,
+        domain: cat.domain,
+        categoryId: cat.categoryId,
+        title: cat.title,
+        status: deriveAggregateStatus(cat.cases, isRunActive),
+        total: cat.total,
+        passed: cat.passed,
+        failed: cat.failed,
+        skipped: cat.skipped,
+        running: cat.running,
+        pending: cat.pending,
+        duration: cat.duration,
+        cases: cat.cases,
+        subcategories,
+      }
+    })
     const allCases = categories.flatMap((cat) => cat.cases)
     result.push({
       domain,

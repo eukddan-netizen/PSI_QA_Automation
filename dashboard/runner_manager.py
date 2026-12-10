@@ -13,7 +13,7 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from dashboard.config import DEFAULT_DASHBOARD_URL, PROJECT_ROOT, RUNS_DATA_DIR, VENV_PYTEST_PATH
+from dashboard.config import DEFAULT_DASHBOARD_URL, PROJECT_ROOT, RUNS_DATA_DIR, VENV_PYTEST_PATH, VENV_PYTHON_PATH
 from dashboard.models import EnvironmentInfo, IngestEvent, StartRunRequest
 from dashboard.store import now_iso, run_store
 
@@ -23,6 +23,29 @@ def is_process_admin() -> bool:
         return bool(ctypes.windll.shell32.IsUserAnAdmin())
     except Exception:
         return False
+
+
+def _kill_process_tree(pid: int) -> None:
+    """Terminates a process and all its child processes on Windows."""
+    if sys.platform == "win32":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+            return
+        except Exception:
+            pass
+
+
+def _base_pytest_cmd() -> list[str]:
+    if VENV_PYTHON_PATH.exists():
+        return [str(VENV_PYTHON_PATH), "-u", "-m", "pytest", "--dashboard", "-s"]
+    return [str(VENV_PYTEST_PATH), "--dashboard", "-s"]
 
 
 class RunnerManager:
@@ -79,6 +102,7 @@ class RunnerManager:
                 cmd,
                 cwd=str(PROJECT_ROOT),
                 env=env,
+                stdin=subprocess.DEVNULL,
                 stdout=log_fp,
                 stderr=subprocess.STDOUT,
                 **popen_kwargs,
@@ -144,7 +168,7 @@ class RunnerManager:
                     environment=EnvironmentInfo(is_admin=is_process_admin()),
                 )
 
-            cmd = [str(VENV_PYTEST_PATH), "--dashboard", "-s"]
+            cmd = _base_pytest_cmd()
             extra_env: dict[str, str] | None = None
 
             if req.nodeids:
@@ -199,7 +223,7 @@ class RunnerManager:
                 environment=EnvironmentInfo(is_admin=is_process_admin()),
             )
 
-            cmd = [str(VENV_PYTEST_PATH), "--dashboard", "-s", *file_paths]
+            cmd = [*_base_pytest_cmd(), *file_paths]
             return self._launch_pytest_unlocked(
                 run_id=run_id,
                 title=run_state.title,
@@ -237,7 +261,7 @@ class RunnerManager:
                 environment=EnvironmentInfo(is_admin=is_process_admin()),
             )
 
-            cmd = [str(VENV_PYTEST_PATH), "--dashboard", "-s", *file_paths]
+            cmd = [*_base_pytest_cmd(), *file_paths]
             return self._launch_pytest_unlocked(
                 run_id=run_id,
                 title=run_state.title,
@@ -293,6 +317,7 @@ class RunnerManager:
                     except subprocess.TimeoutExpired:
                         try:
                             if target_proc.poll() is None:
+                                _kill_process_tree(target_proc.pid)
                                 target_proc.terminate()
                         except Exception:
                             pass
@@ -300,6 +325,7 @@ class RunnerManager:
                 threading.Thread(target=_force_kill_fallback, args=(proc,), daemon=True).start()
             else:
                 try:
+                    _kill_process_tree(proc.pid)
                     proc.terminate()
                 except Exception:
                     pass
