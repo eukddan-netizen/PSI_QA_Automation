@@ -137,20 +137,29 @@ def test_040_서버_V3_단일지정_알약_차단검증(server_session, psi_clie
 @pytest.mark.check01
 @pytest.mark.check01_alyac
 @pytest.mark.tier_b
-def test_050_서버_알약_단일지정_디펜더_우회방지(server_session, psi_client):
-    """
-    [28_0025] 서버 '알약' 단일 지정 상태에서 알약 OFF 후 조치로 Defender가 ON되더라도
-    지정 백신 '알약'이 꺼져 있으므로 재점검 결과 취약 유지(정책 우회 방지) 확인
-    """
-    prepare_suite(need_v3=False, need_alyac=True, suite_label="그룹 3 (정책 우회 방지)")
+def test_050_서버_알약_단일지정_온오프_및_디펜더_우회방지(server_session, psi_client):
+    """[28_0025] 서버 '알약' 단일 지정: 알약 ON 안전 / OFF 취약 및 Defender 우회 방지 확인"""
+    prepare_suite(need_v3=False, need_alyac=True, suite_label="그룹 3 (서버 알약 단일 지정)")
     set_server_vaccines_and_sync(server_session, psi_client, [ALYAC_NAME])
 
     try:
+        # 1) 서버 '알약' 단일 지정 + 알약 ON -> 안전
         set_alyac_realtime(True)
-        set_alyac_realtime(False)
-        res_before = run_inspection_and_get_check01(psi_client, use_reinspect=False)
-        assert res_before["status"] == "취약"
+        res_on = run_inspection_and_get_check01(psi_client, use_reinspect=False)
+        assert res_on["status"] == "안전", (
+            f"[28_0025] 서버 '알약' 지정 + 알약 ON 기대='안전', 실제={res_on['status']!r}"
+        )
+        assert_detail_contains(res_on["detail_text"], ALYAC_NAME, "켜짐")
 
+        # 2) 알약 OFF -> 취약
+        set_alyac_realtime(False)
+        res_before = run_inspection_and_get_check01(psi_client, use_reinspect=True)
+        assert res_before["status"] == "취약", (
+            f"[28_0025] 서버 '알약' 지정 + 알약 OFF 기대='취약', 실제={res_before['status']!r}"
+        )
+        assert_detail_contains(res_before["detail_text"], ALYAC_NAME, "꺼짐")
+
+        # 3) 조치로 Defender가 ON되더라도 지정 백신 '알약'이 OFF이므로 취약 유지 (정책 우회 방지)
         click_check01_remediate_button(psi_client["result_page"])
         inspect_windows_security_after_remediate(
             enter_threat_page=False,
