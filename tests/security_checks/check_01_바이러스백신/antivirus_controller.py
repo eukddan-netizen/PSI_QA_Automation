@@ -1037,12 +1037,20 @@ def uninstall_v3(timeout: float = 240.0) -> None:
             cleanup_v3_popups=True,
         )
     else:
-        # appwiz.cpl로 실행된 경우, 제거 마법사 창이 사라지고 SecurityCenter2에서 V3가 제거될 때까지 구동
+        # appwiz.cpl로 실행된 경우, 제거 마법사 창이 완전히 닫히고 SecurityCenter2/레지스트리에서 V3가 제거될 때까지 구동
+        # (V3는 파일 삭제 초반에 레지스트리/WSC를 먼저 제거하므로, is_v3_installed()==False만으로 조기 종료하면 안 됨)
+        import win32gui
+
         captcha_notified = False
-        deadline = time.time() + timeout
+        start_ts = time.time()
+        deadline = start_ts + timeout
+        last_progress_log_ts = start_ts
+        gone_since: Optional[float] = None
+        completed = False
+
         while time.time() < deadline:
-            if not is_v3_installed():
-                break
+            found_uninstall_win = False
+            acted = False
             for win in Desktop(backend="uia").windows():
                 try:
                     title = (win.window_text() or "").strip()
@@ -1050,6 +1058,11 @@ def uninstall_v3(timeout: float = 240.0) -> None:
                         continue
                     if "popup -" in title.lower() or "V3 365 클리닉" in title:
                         continue
+                    if not win32gui.IsWindowVisible(win.handle):
+                        continue
+
+                    found_uninstall_win = True
+                    gone_since = None
 
                     win_texts = [
                         (t.element_info.name or "").strip()
@@ -1072,6 +1085,7 @@ def uninstall_v3(timeout: float = 240.0) -> None:
                             bname = (btn.element_info.name or "").strip()
                             if "아니요" in bname or bname == "아니오":
                                 _click_uia_control(btn)
+                                acted = True
                                 time.sleep(0.5)
                                 break
                         continue
@@ -1087,11 +1101,32 @@ def uninstall_v3(timeout: float = 240.0) -> None:
                         if any(k in bname for k in ("마침", "완료", "제거", "삭제", "다음", "예(Y)", "예", "확인")):
                             print(f">>> [V3 제거 마법사] '{title}' -> {bname!r} 클릭")
                             _click_uia_control(btn)
+                            acted = True
                             time.sleep(0.8)
                             break
                 except Exception:
                     continue
+
+            if not found_uninstall_win and not is_v3_installed():
+                if gone_since is None:
+                    gone_since = time.time()
+                elif time.time() - gone_since >= 3.0:
+                    completed = True
+                    break
+            else:
+                gone_since = None
+
+            if acted:
+                last_progress_log_ts = time.time()
+            elif found_uninstall_win and (time.time() - last_progress_log_ts >= 30.0):
+                elapsed = int(time.time() - start_ts)
+                print(f">>> [V3 제거] 파일 삭제/제거 진행 대기 중... (경과 {elapsed}초)")
+                last_progress_log_ts = time.time()
+
             time.sleep(1.0)
+
+        if not completed:
+            raise TimeoutError(f"V3 Lite 제거 마법사 완료 대기 시간 초과 ({timeout}초)")
 
     wait_for_av_state(V3_NAME, None, timeout=60.0)
     # 제거 완료 후 남아 있는 'AhnLab V3 Lite 제거를 끝냈습니다.' -> '확인' 팝업까지 반드시 클릭
@@ -1256,11 +1291,10 @@ def uninstall_alyac(timeout: float = 240.0) -> None:
     captcha_notified = False
     brought_hwnds = set()
     deadline = time.time() + timeout
+    gone_since: Optional[float] = None
 
     while time.time() < deadline:
-        if not is_alyac_installed():
-            break
-
+        found_uninstall_win = False
         for win in Desktop(backend="uia").windows():
             try:
                 title = (win.window_text() or "").strip()
@@ -1271,6 +1305,9 @@ def uninstall_alyac(timeout: float = 240.0) -> None:
                     continue
                 if not win32gui.IsWindowVisible(win.handle):
                     continue
+
+                found_uninstall_win = True
+                gone_since = None
 
                 # '알약 제거하기' 창이 다른 창 뒤에 가려지지 않도록 최상단 활성화
                 if win.handle not in brought_hwnds or win32gui.IsIconic(win.handle):
@@ -1356,8 +1393,15 @@ def uninstall_alyac(timeout: float = 240.0) -> None:
             except Exception:
                 continue
 
-        if proc is not None and proc.poll() is not None and not is_alyac_installed():
-            break
+        if not found_uninstall_win and not is_alyac_installed():
+            if proc is not None and proc.poll() is not None:
+                break
+            if gone_since is None:
+                gone_since = time.time()
+            elif time.time() - gone_since >= 3.0:
+                break
+        else:
+            gone_since = None
         time.sleep(0.8)
 
     wait_for_av_state(ALYAC_NAME, None, timeout=60.0)
