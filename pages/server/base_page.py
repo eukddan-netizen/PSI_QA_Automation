@@ -4,7 +4,7 @@ PSI 관리자 웹 콘솔 (https://192.168.4.151) 공통 Playwright Base Page Obj
 
 import re
 import time
-from typing import List, Optional, Tuple
+from typing import List, Optional, Sequence, Tuple
 from playwright.sync_api import Locator, Page
 
 from core.desktop_utils import bring_chrome_to_front, dismiss_chrome_bubbles
@@ -97,16 +97,32 @@ class AdminBasePage:
                 continue
         return None
 
-    def _click_modal_button(self, button_text: str, timeout: float = 10.0) -> str:
+    def _click_any_modal_button(
+        self,
+        button_texts: Sequence[str],
+        timeout: float = 10.0,
+        loading_timeout: float = 12.0,
+    ) -> Optional[Tuple[str, str]]:
         """
         로딩 오버레이('서버의 응답을 기다리는 중입니다.' 등)를 건너뛰고
-        실제 버튼이 표시된 확인/선택 모달이 뜰 때까지 대기한 뒤 버튼을 클릭하고,
-        해당 모달/버튼이 닫히고 후속 로딩이 끝날 때까지 대기한 후 모달 본문 텍스트를 반환합니다.
+        `button_texts` 중 하나가 표시된 활성 모달이 뜰 때까지 단일 루프로 대기한 뒤 클릭하고,
+        해당 모달/버튼이 닫히고 후속 로딩이 끝날 때까지 대기한 후 (클릭한 버튼명, 모달 본문)을 반환합니다.
+        시간 내 모달이 뜨지 않으면 None을 반환합니다.
         """
+        labels = [t for t in button_texts if t]
+        if not labels:
+            return None
+
         deadline = time.time() + timeout
         while time.time() < deadline:
-            found = self._find_visible_modal_and_button(button_text)
-            if found is None:
+            found_label: Optional[str] = None
+            found: Optional[Tuple[Locator, Locator, str]] = None
+            for label in labels:
+                found = self._find_visible_modal_and_button(label)
+                if found is not None:
+                    found_label = label
+                    break
+            if found is None or found_label is None:
                 self.page.wait_for_timeout(150)
                 continue
 
@@ -117,14 +133,15 @@ class AdminBasePage:
                     self.page.wait_for_timeout(150)
                     continue
                 modal_text = latest_text
-                btn.click(timeout=2000)
+                remaining_ms = max(500, min(2000, int((deadline - time.time()) * 1000)))
+                btn.click(timeout=remaining_ms)
             except Exception:
                 # 클릭 직전 모달 DOM이 교체(로딩 전환 등)된 경우 루프 재탐색
                 self.page.wait_for_timeout(150)
                 continue
 
             # 클릭한 버튼/모달이 사라질 때까지 대기 (같은 컨테이너가 다음 모달로 재사용되는 경우도 텍스트 변화로 감지)
-            close_deadline = time.time() + timeout
+            close_deadline = time.time() + max(timeout, 5.0)
             while time.time() < close_deadline:
                 try:
                     if not btn.is_visible():
@@ -136,8 +153,20 @@ class AdminBasePage:
                     break
                 self.page.wait_for_timeout(120)
 
-            self.wait_for_loading_clear(timeout=timeout)
-            return modal_text
+            self.wait_for_loading_clear(timeout=max(loading_timeout, timeout))
+            return found_label, modal_text
+
+        return None
+
+    def _click_modal_button(self, button_text: str, timeout: float = 10.0) -> str:
+        """
+        로딩 오버레이('서버의 응답을 기다리는 중입니다.' 등)를 건너뛰고
+        실제 버튼이 표시된 확인/선택 모달이 뜰 때까지 대기한 뒤 버튼을 클릭하고,
+        해당 모달/버튼이 닫히고 후속 로딩이 끝날 때까지 대기한 후 모달 본문 텍스트를 반환합니다.
+        """
+        res = self._click_any_modal_button([button_text], timeout=timeout, loading_timeout=max(timeout, 12.0))
+        if res is not None:
+            return res[1]
 
         raise TimeoutError(
             f"'{button_text}' 버튼이 포함된 모달이 {timeout}초 내에 처리되지 않았습니다. "

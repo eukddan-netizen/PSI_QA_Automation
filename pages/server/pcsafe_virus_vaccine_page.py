@@ -33,6 +33,54 @@ class AdminPcsafeVirusVaccinePage(AdminBasePage):
         self.page.locator("table").first.wait_for(state="visible", timeout=10000)
         self.page.locator("text=/Total\\s+\\d+/").first.wait_for(state="visible", timeout=10000)
         self.wait_for_loading_clear(timeout=10.0)
+        self._clear_blocking_modals()
+
+    def _has_blocking_modal(self) -> bool:
+        """현재 화면에 로딩이 아닌 가시 모달/백드롭 오버레이가 떠 있는지 확인"""
+        overlays = self.page.locator("div.fixed.z-50, div.fixed[class*='bg-gray-'], div[role='dialog']")
+        try:
+            for i in range(overlays.count()):
+                ov = overlays.nth(i)
+                if not ov.is_visible():
+                    continue
+                txt = (ov.inner_text() or "").strip()
+                if self._is_loading_text(txt) and ov.locator("button").count() == 0:
+                    continue
+                if not txt and not any((b.inner_text() or "").strip() for b in ov.locator("button").all()):
+                    continue
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _clear_blocking_modals(self) -> None:
+        """이전 작업 실패 등으로 남아 있는 확인/알림 모달 오버레이를 안전하게 정리"""
+        if not self._has_blocking_modal():
+            return
+
+        print(
+            f">>> [관리자 웹] 잔여 모달 오버레이 감지 -> 자동 정리 시도 "
+            f"({self._describe_visible_overlays()})"
+        )
+        for _ in range(3):
+            if not self._has_blocking_modal():
+                return
+            res = self._click_any_modal_button(
+                ("취소", "닫기", "확인", "예"),
+                timeout=1.5,
+                loading_timeout=10.0,
+            )
+            if res is None:
+                try:
+                    self.page.keyboard.press("Escape")
+                    self.page.wait_for_timeout(250)
+                except Exception:
+                    break
+        if self._has_blocking_modal():
+            print(">>> [관리자 웹] 잔여 모달 미해제 -> 페이지 새로고침으로 상태 복구")
+            self.page.goto(self.VIRUS_VACCINE_URL, timeout=15000)
+            self.page.locator("table").first.wait_for(state="visible", timeout=10000)
+            self.wait_for_loading_clear(timeout=10.0)
 
     def get_registered_vaccines(self) -> List[str]:
         """현재 등록된 지정 백신 이름 목록 반환 (미등록 시 빈 리스트)"""
@@ -71,20 +119,26 @@ class AdminPcsafeVirusVaccinePage(AdminBasePage):
             self.page.wait_for_timeout(200)
         return list(state.get("names") or [])
 
-    def _dismiss_confirm_modals(self, max_clicks: int = 3, per_click_timeout: float = 2.0) -> None:
+    def _dismiss_confirm_modals(
+        self,
+        max_clicks: int = 4,
+        first_timeout: float = 5.0,
+        next_timeout: float = 2.5,
+    ) -> int:
         """등록/삭제 직후 표시되는 확인/알림 모달을 모두 닫고 로딩 종료까지 대기"""
-        for _ in range(max_clicks):
-            clicked = False
-            for btn_label in ("확인", "예", "삭제"):
-                try:
-                    self._click_modal_button(btn_label, timeout=per_click_timeout)
-                    clicked = True
-                    break
-                except TimeoutError:
-                    continue
-            if not clicked:
+        clicked_count = 0
+        for idx in range(max_clicks):
+            wait_sec = first_timeout if idx == 0 else next_timeout
+            labels = ("확인", "예", "삭제") if idx == 0 else ("확인", "예", "삭제", "닫기")
+            res = self._click_any_modal_button(labels, timeout=wait_sec, loading_timeout=12.0)
+            if res is None:
                 break
-        self.wait_for_loading_clear(timeout=10.0)
+            btn_label, modal_text = res
+            clicked_count += 1
+            summary = modal_text.replace("\n", " | ")[:80]
+            print(f">>> [관리자 웹] 모달 처리 ({clicked_count}): '{btn_label}' 클릭 ({summary})")
+        self.wait_for_loading_clear(timeout=12.0)
+        return clicked_count
 
     def add_vaccine(self, name: str, timeout: float = 10.0) -> None:
         """지정 백신 1건 등록 (이미 등록되어 있으면 스킵)"""
@@ -116,7 +170,7 @@ class AdminPcsafeVirusVaccinePage(AdminBasePage):
         save_btn.click()
 
         # 모달이 닫히거나 확인 알림창 처리
-        self._dismiss_confirm_modals(max_clicks=2, per_click_timeout=1.5)
+        self._dismiss_confirm_modals(max_clicks=3, first_timeout=5.0, next_timeout=2.0)
 
         deadline = time.time() + timeout
         while time.time() < deadline:
@@ -128,7 +182,7 @@ class AdminPcsafeVirusVaccinePage(AdminBasePage):
             f"백신 '{target}' 등록 후 목록 반영 대기 시간 초과 (현재 목록: {self.get_registered_vaccines()})"
         )
 
-    def delete_vaccines(self, names: List[str], timeout: float = 10.0) -> None:
+    def delete_vaccines(self, names: List[str], timeout: float = 15.0) -> None:
         """지정된 이름의 백신들을 체크박스 선택 후 '목록 삭제'로 제거"""
         targets = [n.strip() for n in names if n and n.strip()]
         if not targets:
@@ -140,6 +194,7 @@ class AdminPcsafeVirusVaccinePage(AdminBasePage):
             print(f">>> [관리자 웹] 삭제 대상 {targets} 미존재 -> 스킵")
             return
 
+        self._clear_blocking_modals()
         print(f">>> [관리자 웹] 바이러스 백신 삭제: {to_delete}")
         rows = self.page.locator("table tbody tr")
         checked_count = 0
@@ -159,17 +214,20 @@ class AdminPcsafeVirusVaccinePage(AdminBasePage):
             return
 
         self.page.get_by_role("button", name="목록 삭제", exact=True).first.click()
-        self._dismiss_confirm_modals(max_clicks=3, per_click_timeout=2.0)
+        self._dismiss_confirm_modals(max_clicks=4, first_timeout=5.0, next_timeout=2.5)
 
         deadline = time.time() + timeout
         while time.time() < deadline:
+            if self._has_blocking_modal():
+                self._dismiss_confirm_modals(max_clicks=2, first_timeout=1.5, next_timeout=1.5)
             remaining = self.get_registered_vaccines()
             if not any(n in remaining for n in to_delete):
                 print(f">>> [관리자 웹] 백신 삭제 확인 완료 (잔여 목록: {remaining})")
                 return
             self.page.wait_for_timeout(200)
         raise TimeoutError(
-            f"백신 {to_delete} 삭제 후 목록 반영 대기 시간 초과 (현재 목록: {self.get_registered_vaccines()})"
+            f"백신 {to_delete} 삭제 후 목록 반영 대기 시간 초과 "
+            f"(현재 목록: {self.get_registered_vaccines()}, 오버레이: {self._describe_visible_overlays()})"
         )
 
     def clear_all_vaccines(self, timeout: float = 10.0) -> None:
