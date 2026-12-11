@@ -149,7 +149,8 @@ export function TargetSelector({
 }: TargetSelectorProps) {
   const [open, setOpen] = useState(false)
   const [search, setSearch] = useState('')
-  const [expandedParents, setExpandedParents] = useState<Set<string>>(() => new Set(['check_01']))
+  const [expandedDomains, setExpandedDomains] = useState<Set<string>>(() => new Set())
+  const [expandedParents, setExpandedParents] = useState<Set<string>>(() => new Set())
   const containerRef = useRef<HTMLDivElement | null>(null)
 
   const appChildren = useMemo(
@@ -229,6 +230,15 @@ export function TargetSelector({
     if (next.has(id)) next.delete(id)
     else next.add(id)
     onChangeSelection(next, false)
+  }
+
+  const toggleDomainExpand = (domain: string) => {
+    setExpandedDomains((prev) => {
+      const next = new Set(prev)
+      if (next.has(domain)) next.delete(domain)
+      else next.add(domain)
+      return next
+    })
   }
 
   const toggleParentExpand = (parentId: string) => {
@@ -411,176 +421,216 @@ export function TargetSelector({
           {/* Hierarchical Checkbox Tree */}
           <div className="max-h-[420px] overflow-y-auto p-2 space-y-2.5 text-[12px]">
             {/* Parent Group 1: app_checks */}
-            {filteredAppChildren.length > 0 && (
-              <div>
-                <button
-                  type="button"
-                  onClick={() => toggleGroup(appChildren, appAllChecked)}
-                  className="flex w-full items-center justify-between rounded px-2 py-1.5 text-left font-semibold transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
-                >
-                  <span className="flex items-center gap-2 min-w-0">
-                    <CheckboxBox checked={appAllChecked} indeterminate={appIndeterminate} />
-                    <span className="truncate">app_checks (프로그램 기능 점검)</span>
-                  </span>
-                  <span className="font-mono-code ml-2 shrink-0 text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                    {appSelectedCount}/{appChildren.length}
-                  </span>
-                </button>
+            {filteredAppChildren.length > 0 && (() => {
+              const isAppExpanded = q.length > 0 || expandedDomains.has('app_checks')
+              return (
+                <div>
+                  <div className="flex w-full items-center gap-1 rounded px-1 py-1.5 transition-colors hover:bg-[var(--bg-hover)]">
+                    <button
+                      type="button"
+                      onClick={() => toggleDomainExpand('app_checks')}
+                      aria-label="app_checks 하위 항목 펼치기"
+                      className="flex h-4 w-4 shrink-0 items-center justify-center rounded cursor-pointer opacity-75 hover:opacity-100"
+                      style={{ color: 'var(--text-muted)' }}
+                    >
+                      {isAppExpanded ? (
+                        <ChevronDown className="h-3.5 w-3.5" />
+                      ) : (
+                        <ChevronRight className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => toggleGroup(appChildren, appAllChecked)}
+                      className="flex min-w-0 flex-1 items-center justify-between text-left font-semibold cursor-pointer"
+                    >
+                      <span className="flex items-center gap-2 min-w-0">
+                        <CheckboxBox checked={appAllChecked} indeterminate={appIndeterminate} />
+                        <span className="truncate">app_checks (프로그램 기능 점검)</span>
+                      </span>
+                      <span className="font-mono-code ml-2 shrink-0 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                        {appSelectedCount}/{appChildren.length}
+                      </span>
+                    </button>
+                  </div>
 
-                {/* Indented Children */}
-                <div
-                  className="ml-3.5 mt-0.5 space-y-0.5 border-l pl-3"
-                  style={{ borderColor: 'var(--border-subtle)' }}
-                >
-                  {filteredAppChildren.map((item) => {
-                    const checked = selectedIds.has(item.id)
-                    return (
-                      <button
-                        key={item.id}
-                        type="button"
-                        title={item.description}
-                        onClick={() => toggleItem(item.id)}
-                        className="flex w-full items-center gap-2 rounded px-2 py-1 text-left transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
-                        style={{ color: checked ? 'var(--text-primary)' : 'var(--text-secondary)' }}
-                      >
-                        <CheckboxBox checked={checked} />
-                        <span className="truncate text-[11.5px]">{item.label}</span>
-                      </button>
-                    )
-                  })}
+                  {/* Indented Children */}
+                  {isAppExpanded && (
+                    <div
+                      className="ml-3.5 mt-0.5 space-y-0.5 border-l pl-3"
+                      style={{ borderColor: 'var(--border-subtle)' }}
+                    >
+                      {filteredAppChildren.map((item) => {
+                        const checked = selectedIds.has(item.id)
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            title={item.description}
+                            onClick={() => toggleItem(item.id)}
+                            className="flex w-full items-center gap-2 rounded px-2 py-1 text-left transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
+                            style={{ color: checked ? 'var(--text-primary)' : 'var(--text-secondary)' }}
+                          >
+                            <CheckboxBox checked={checked} />
+                            <span className="truncate text-[11.5px]">{item.label}</span>
+                          </button>
+                        )
+                      })}
+                    </div>
+                  )}
                 </div>
-              </div>
-            )}
+              )
+            })()}
 
             {/* Parent Group 2: security_checks (1~53 numeric order + expandable sub-groups) */}
-            {filteredSecParents.length > 0 && (
-              <div>
-                <button
-                  type="button"
-                  onClick={() => toggleGroup(secLeafPresets, secAllChecked)}
-                  className="flex w-full items-center justify-between rounded px-2 py-1.5 text-left font-semibold transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
-                >
-                  <span className="flex items-center gap-2 min-w-0">
-                    <CheckboxBox checked={secAllChecked} indeterminate={secIndeterminate} />
-                    <span className="truncate">security_checks (보안점검 항목 1~53)</span>
-                  </span>
-                  <span className="font-mono-code ml-2 shrink-0 text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                    {secSelectedCount}/{secLeafPresets.length}
-                  </span>
-                </button>
+            {filteredSecParents.length > 0 && (() => {
+              const isSecExpanded = q.length > 0 || expandedDomains.has('security_checks')
+              return (
+                <div>
+                  <div className="flex w-full items-center gap-1 rounded px-1 py-1.5 transition-colors hover:bg-[var(--bg-hover)]">
+                    <button
+                      type="button"
+                      onClick={() => toggleDomainExpand('security_checks')}
+                      aria-label="security_checks 하위 항목 펼치기"
+                      className="flex h-4 w-4 shrink-0 items-center justify-center rounded cursor-pointer opacity-75 hover:opacity-100"
+                      style={{ color: 'var(--text-muted)' }}
+                    >
+                      {isSecExpanded ? (
+                        <ChevronDown className="h-3.5 w-3.5" />
+                      ) : (
+                        <ChevronRight className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => toggleGroup(secLeafPresets, secAllChecked)}
+                      className="flex min-w-0 flex-1 items-center justify-between text-left font-semibold cursor-pointer"
+                    >
+                      <span className="flex items-center gap-2 min-w-0">
+                        <CheckboxBox checked={secAllChecked} indeterminate={secIndeterminate} />
+                        <span className="truncate">security_checks (보안점검 항목 1~53)</span>
+                      </span>
+                      <span className="font-mono-code ml-2 shrink-0 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                        {secSelectedCount}/{secLeafPresets.length}
+                      </span>
+                    </button>
+                  </div>
 
-                {/* Indented Children: 1~53 */}
-                <div
-                  className="ml-3.5 mt-0.5 space-y-0.5 border-l pl-2.5"
-                  style={{ borderColor: 'var(--border-subtle)' }}
-                >
-                  {filteredSecParents.map(({ parent, children }) => {
-                    const allKids = secChildrenByParent.get(parent.id) ?? []
-                    const hasKids = allKids.length > 0
+                  {/* Indented Children: 1~53 */}
+                  {isSecExpanded && (
+                    <div
+                      className="ml-3.5 mt-0.5 space-y-0.5 border-l pl-2.5"
+                      style={{ borderColor: 'var(--border-subtle)' }}
+                    >
+                      {filteredSecParents.map(({ parent, children }) => {
+                        const allKids = secChildrenByParent.get(parent.id) ?? []
+                        const hasKids = allKids.length > 0
 
-                    if (!hasKids) {
-                      const checked = selectedIds.has(parent.id)
-                      return (
-                        <button
-                          key={parent.id}
-                          type="button"
-                          title={parent.description}
-                          onClick={() => toggleItem(parent.id)}
-                          className="flex w-full items-center gap-2 rounded px-2 py-1 text-left transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
-                          style={{ color: checked ? 'var(--text-primary)' : 'var(--text-secondary)' }}
-                        >
-                          <CheckboxBox checked={checked} />
-                          <span className="truncate text-[11.5px]">{parent.label}</span>
-                        </button>
-                      )
-                    }
-
-                    const selectedKidsCount = allKids.filter((k) => selectedIds.has(k.id)).length
-                    const parentAllChecked = selectedKidsCount === allKids.length
-                    const parentIndeterminate =
-                      selectedKidsCount > 0 && selectedKidsCount < allKids.length
-                    const isExpanded = q.length > 0 || expandedParents.has(parent.id)
-
-                    return (
-                      <div key={parent.id}>
-                        <div className="flex w-full items-center gap-1 rounded px-1 py-1 transition-colors hover:bg-[var(--bg-hover)]">
-                          <button
-                            type="button"
-                            onClick={() => toggleParentExpand(parent.id)}
-                            aria-label={`${parent.label} 하위 항목 펼치기`}
-                            className="flex h-4 w-4 shrink-0 items-center justify-center rounded cursor-pointer opacity-75 hover:opacity-100"
-                            style={{ color: 'var(--text-muted)' }}
-                          >
-                            {isExpanded ? (
-                              <ChevronDown className="h-3 w-3" />
-                            ) : (
-                              <ChevronRight className="h-3 w-3" />
-                            )}
-                          </button>
-
-                          <button
-                            type="button"
-                            title={parent.description}
-                            onClick={() => toggleGroup(allKids, parentAllChecked)}
-                            className="flex min-w-0 flex-1 items-center justify-between gap-2 text-left cursor-pointer"
-                            style={{
-                              color:
-                                parentAllChecked || parentIndeterminate
-                                  ? 'var(--text-primary)'
-                                  : 'var(--text-secondary)',
-                            }}
-                          >
-                            <span className="flex items-center gap-2 min-w-0">
-                              <CheckboxBox
-                                checked={parentAllChecked}
-                                indeterminate={parentIndeterminate}
-                              />
-                              <span className="truncate text-[11.5px] font-medium">
-                                {parent.label}
-                              </span>
-                            </span>
-                            <span
-                              className="font-mono-code shrink-0 text-[10.5px]"
-                              style={{ color: 'var(--text-muted)' }}
+                        if (!hasKids) {
+                          const checked = selectedIds.has(parent.id)
+                          return (
+                            <button
+                              key={parent.id}
+                              type="button"
+                              title={parent.description}
+                              onClick={() => toggleItem(parent.id)}
+                              className="flex w-full items-center gap-2 rounded px-2 py-1 text-left transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
+                              style={{ color: checked ? 'var(--text-primary)' : 'var(--text-secondary)' }}
                             >
-                              {selectedKidsCount}/{allKids.length}
-                            </span>
-                          </button>
-                        </div>
+                              <CheckboxBox checked={checked} />
+                              <span className="truncate text-[11.5px]">{parent.label}</span>
+                            </button>
+                          )
+                        }
 
-                        {isExpanded && (
-                          <div
-                            className="ml-5 mt-0.5 space-y-0.5 border-l pl-2.5"
-                            style={{ borderColor: 'var(--border-subtle)' }}
-                          >
-                            {children.map((kid) => {
-                              const kidChecked = selectedIds.has(kid.id)
-                              return (
-                                <button
-                                  key={kid.id}
-                                  type="button"
-                                  title={kid.description}
-                                  onClick={() => toggleItem(kid.id)}
-                                  className="flex w-full items-center gap-2 rounded px-2 py-1 text-left transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
-                                  style={{
-                                    color: kidChecked
+                        const selectedKidsCount = allKids.filter((k) => selectedIds.has(k.id)).length
+                        const parentAllChecked = selectedKidsCount === allKids.length
+                        const parentIndeterminate =
+                          selectedKidsCount > 0 && selectedKidsCount < allKids.length
+                        const isExpanded = q.length > 0 || expandedParents.has(parent.id)
+
+                        return (
+                          <div key={parent.id}>
+                            <div className="flex w-full items-center gap-1 rounded px-1 py-1 transition-colors hover:bg-[var(--bg-hover)]">
+                              <button
+                                type="button"
+                                onClick={() => toggleParentExpand(parent.id)}
+                                aria-label={`${parent.label} 하위 항목 펼치기`}
+                                className="flex h-4 w-4 shrink-0 items-center justify-center rounded cursor-pointer opacity-75 hover:opacity-100"
+                                style={{ color: 'var(--text-muted)' }}
+                              >
+                                {isExpanded ? (
+                                  <ChevronDown className="h-3 w-3" />
+                                ) : (
+                                  <ChevronRight className="h-3 w-3" />
+                                )}
+                              </button>
+
+                              <button
+                                type="button"
+                                title={parent.description}
+                                onClick={() => toggleGroup(allKids, parentAllChecked)}
+                                className="flex min-w-0 flex-1 items-center justify-between gap-2 text-left cursor-pointer"
+                                style={{
+                                  color:
+                                    parentAllChecked || parentIndeterminate
                                       ? 'var(--text-primary)'
                                       : 'var(--text-secondary)',
-                                  }}
+                                }}
+                              >
+                                <span className="flex items-center gap-2 min-w-0">
+                                  <CheckboxBox
+                                    checked={parentAllChecked}
+                                    indeterminate={parentIndeterminate}
+                                  />
+                                  <span className="truncate text-[11.5px] font-medium">
+                                    {parent.label}
+                                  </span>
+                                </span>
+                                <span
+                                  className="font-mono-code shrink-0 text-[10.5px]"
+                                  style={{ color: 'var(--text-muted)' }}
                                 >
-                                  <CheckboxBox checked={kidChecked} />
-                                  <span className="truncate text-[11px]">{kid.label}</span>
-                                </button>
-                              )
-                            })}
+                                  {selectedKidsCount}/{allKids.length}
+                                </span>
+                              </button>
+                            </div>
+
+                            {isExpanded && (
+                              <div
+                                className="ml-5 mt-0.5 space-y-0.5 border-l pl-2.5"
+                                style={{ borderColor: 'var(--border-subtle)' }}
+                              >
+                                {children.map((kid) => {
+                                  const kidChecked = selectedIds.has(kid.id)
+                                  return (
+                                    <button
+                                      key={kid.id}
+                                      type="button"
+                                      title={kid.description}
+                                      onClick={() => toggleItem(kid.id)}
+                                      className="flex w-full items-center gap-2 rounded px-2 py-1 text-left transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
+                                      style={{
+                                        color: kidChecked
+                                          ? 'var(--text-primary)'
+                                          : 'var(--text-secondary)',
+                                      }}
+                                    >
+                                      <CheckboxBox checked={kidChecked} />
+                                      <span className="truncate text-[11px]">{kid.label}</span>
+                                    </button>
+                                  )
+                                })}
+                              </div>
+                            )}
                           </div>
-                        )}
-                      </div>
-                    )
-                  })}
+                        )
+                      })}
+                    </div>
+                  )}
                 </div>
-              </div>
-            )}
+              )
+            })()}
 
             {filteredAppChildren.length === 0 && filteredSecParents.length === 0 && (
               <div className="py-6 text-center text-[11.5px]" style={{ color: 'var(--text-muted)' }}>

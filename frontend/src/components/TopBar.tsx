@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useMemo, useState } from 'react'
 import {
   Bell,
   BellOff,
@@ -66,17 +66,6 @@ export function TopBar({
   const [launching, setLaunching] = useState(false)
   const [resuming, setResuming] = useState(false)
   const [retryingFailed, setRetryingFailed] = useState(false)
-  const initializedRef = useRef(false)
-
-  useEffect(() => {
-    if (!initializedRef.current && presets.length > 0) {
-      initializedRef.current = true
-      const appChildIds = presets
-        .filter((p) => p.domain === 'app_checks' && p.id !== 'app_all')
-        .map((p) => p.id)
-      setSelectedIds(new Set(appChildIds))
-    }
-  }, [presets])
 
   const runPayload = useMemo(
     () => buildRunPayload(presets, selectedIds, useAllTarget),
