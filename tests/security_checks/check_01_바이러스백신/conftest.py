@@ -35,6 +35,58 @@ from tests.security_checks.check_01_바이러스백신.antivirus_controller impo
 CHECK_NUM = 1
 ITEM_KEYWORD = "바이러스 백신 설치 및 실행"
 AUTO_INSTALL = os.environ.get("PSI_AV_AUTO_INSTALL", "1") == "1"
+_RUN_FINAL_AV_CLEANUP = False
+
+
+def schedule_final_av_cleanup() -> None:
+    """
+    check_01 전체 시나리오의 마지막 테스트(test_05_v3_lite::test_030)가 실행되었음을 표시하여,
+    패키지 종료 시 V3/알약을 모두 삭제(디폴트 상태 복원)하도록 예약합니다.
+    """
+    global _RUN_FINAL_AV_CLEANUP
+    _RUN_FINAL_AV_CLEANUP = True
+
+
+@pytest.fixture(scope="package", autouse=True)
+def cleanup_third_party_antivirus_after_package():
+    """
+    1번 항목(바이러스 백신)의 마지막 테스트(test_05_v3_lite::test_030)까지
+    실행이 완료된 경우에만 PC에 설치된 타사 백신(V3 Lite, 알약)을 모두 제거하여
+    Windows Defender 단독(디폴트) 상태로 원복합니다.
+    - 3. 알약 단독 / 4. 복수 백신 / 개별 테스트 실행 중에는 다음 테스트에서
+      설치된 백신을 그대로 재사용할 수 있도록 삭제하지 않습니다.
+    """
+    global _RUN_FINAL_AV_CLEANUP
+    _RUN_FINAL_AV_CLEANUP = False
+    yield
+    should_cleanup = _RUN_FINAL_AV_CLEANUP
+    _RUN_FINAL_AV_CLEANUP = False
+    if not AUTO_INSTALL or not should_cleanup:
+        return
+
+    has_v3 = is_v3_installed()
+    has_alyac = is_alyac_installed()
+    if not has_v3 and not has_alyac:
+        print(">>> [최종 종료 원복] V3/알약 미설치(디폴트 상태) 확인 완료")
+        return
+
+    print(
+        f">>> [최종 종료 원복] 타사 백신 제거 시작 "
+        f"(현재 상태: V3={has_v3}, 알약={has_alyac} -> 디폴트: V3/알약 모두 삭제)"
+    )
+    try:
+        ensure_installed_suite(need_v3=False, need_alyac=False)
+        if find_av_state(DEFENDER_NAME) != "ON":
+            try:
+                set_defender_realtime(True)
+            except (DefenderTamperProtectedError, Exception) as exc:
+                print(f">>> [경고] 최종 종료 시 Defender ON 복구 스킵: {exc}")
+        print(
+            f">>> [최종 종료 원복] V3/알약 삭제 완료 "
+            f"(최종 OS 백신 상태: {get_antivirus_state_map()})"
+        )
+    except Exception as exc:
+        print(f">>> [경고] 최종 종료 시 V3/알약 제거 중 오류: {exc}")
 
 
 @pytest.fixture(scope="package")
@@ -113,6 +165,13 @@ def psi_client():
         yield state
     finally:
         close_windows_security_windows()
+        try:
+            from tests.security_checks.check_01_바이러스백신.antivirus_controller import (
+                dismiss_v3_popups_and_browser,
+            )
+            dismiss_v3_popups_and_browser()
+        except Exception:
+            pass
         ctrl = state.get("ctrl")
         if ctrl is not None:
             try:

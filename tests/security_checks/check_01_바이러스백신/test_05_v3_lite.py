@@ -17,6 +17,7 @@ from tests.security_checks.check_01_바이러스백신.conftest import (
     click_check01_remediate_button,
     prepare_suite,
     run_inspection_and_get_check01,
+    schedule_final_av_cleanup,
     set_server_vaccines_and_sync,
 )
 
@@ -100,3 +101,4 @@ def test_030_서버_알약_단일지정_V3_차단검증(server_session, psi_clie
         assert_detail_contains(res["detail_text"], "관리자가 지정한", ALYAC_NAME)
     finally:
         set_server_vaccines_and_sync(server_session, psi_client, [])
+        schedule_final_av_cleanup()
