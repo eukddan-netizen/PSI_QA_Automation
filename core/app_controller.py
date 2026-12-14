@@ -42,6 +42,21 @@ class AppController:
     EXE_NAME = "taKeeper.exe"
     # 닫기 버튼 숨김 / Alt+F4 차단 옵션이 켜진 인사 UI를 강제 종료할 때 허용되는 전용 팝업 프로세스
     HR_UI_SAFE_KILL_EXES = {"tapopper.exe", "wznoticeview.exe", "tatoaster.exe"}
+    # 트레이 알림/정보 팝업(#32770) 소유 프로세스 화이트리스트 (외부 광고/알림 팝업 오감지 방지)
+    TRAY_DIALOG_ALLOWED_EXES = {
+        "taassistant.exe",
+        "tastrassistant.exe",
+        "tastragent.exe",
+        "tastrsvc.exe",
+        "taprsagentv5.exe",
+        "taprssvrv5.exe",
+        "takeeper.exe",
+        "tapopper.exe",
+        "tatoaster.exe",
+        "tasvr.exe",
+        "wznoticeview.exe",
+        "wzupdater.exe",
+    }
 
     # 트레이 우클릭 메뉴(#32768, 전체 높이 약 210px) 내 각 항목의 세로 상대 비율
     TRAY_MENU_RATIOS = {
@@ -470,9 +485,19 @@ class AppController:
             if opened_overflow:
                 self._close_tray_overflow()
 
-    @staticmethod
-    def _find_tray_dialogs(exclude_hwnds: Optional[set] = None) -> List[Tuple[int, str]]:
-        """현재 화면에 표시된 트레이 알림/정보 팝업(#32770)들의 (HWND, 본문 텍스트) 목록을 반환합니다."""
+    @classmethod
+    def _is_topaegis_window(cls, hwnd: int) -> bool:
+        """창 핸들(HWND)이 TopAegis 보안 에이전트 프로세스 소유인지 확인합니다."""
+        _, exe_name, full_path = cls._get_process_path_by_hwnd(hwnd)
+        if full_path and "topaegis" in full_path:
+            return True
+        if exe_name in cls.TRAY_DIALOG_ALLOWED_EXES:
+            return True
+        return False
+
+    @classmethod
+    def _find_tray_dialogs(cls, exclude_hwnds: Optional[set] = None) -> List[Tuple[int, str]]:
+        """현재 화면에 표시된 TopAegis 트레이 알림/정보 팝업(#32770)들의 (HWND, 본문 텍스트) 목록을 반환합니다."""
         if exclude_hwnds is None:
             exclude_hwnds = set()
 
@@ -483,8 +508,8 @@ class AppController:
                     rect = win32gui.GetWindowRect(h)
                     w = rect[2] - rect[0]
                     h_len = rect[3] - rect[1]
-                    # TopAegis 팝업 크기 필터 (가로 150~600, 세로 80~450)
-                    if 150 < w < 600 and 80 < h_len < 450:
+                    # TopAegis 팝업 크기 필터 (가로 150~600, 세로 80~450) + 소유 프로세스 필터
+                    if 150 < w < 600 and 80 < h_len < 450 and cls._is_topaegis_window(h):
                         found_hwnds.append(h)
         win32gui.EnumWindows(cb, None)
 
@@ -502,15 +527,14 @@ class AppController:
 
     def wait_for_tray_dialog(self, timeout: float = 20.0, exclude_hwnds: Optional[set] = None) -> Optional[Tuple[int, str]]:
         """
-        트레이 메뉴 클릭 후 출력되는 Win32 알림/정보 팝업(#32770)의 (HWND, 본문 텍스트)를 반환합니다.
+        트레이 메뉴 클릭 후 출력되는 TopAegis Win32 알림/정보 팝업(#32770)의 (HWND, 본문 텍스트)를 반환합니다.
         보안 에이전트 팝업은 윈도우 타이틀이 빈 문자열이고 내부 자식(Static) 컨트롤에 텍스트가 나뉘어 있으므로,
         모든 자식 컨트롤의 텍스트를 수집하여 결합합니다.
         """
         start = time.time()
         while time.time() - start < timeout:
             for dlg_hwnd, full_text in self._find_tray_dialogs(exclude_hwnds=exclude_hwnds):
-                combined = full_text.replace("\n", " ")
-                if any(k in combined for k in ("TA-", "서버", "IP", "소프트웨어", "폰트", "재검사", "업데이트", "성공")) or full_text:
+                if full_text:
                     return dlg_hwnd, full_text
 
             time.sleep(0.3)
@@ -617,14 +641,14 @@ class AppController:
         return hwnds
 
     @staticmethod
-    def _get_process_info_by_hwnd(hwnd: int) -> Tuple[int, str]:
-        """창 핸들(HWND)의 소유 프로세스 (PID, 소문자 실행파일명) 반환"""
+    def _get_process_path_by_hwnd(hwnd: int) -> Tuple[int, str, str]:
+        """창 핸들(HWND)의 소유 프로세스 (PID, 소문자 실행파일명, 소문자 전체경로) 반환"""
         try:
             _, pid = win32process.GetWindowThreadProcessId(hwnd)
         except Exception:
-            return 0, ""
+            return 0, "", ""
         if not pid:
-            return 0, ""
+            return 0, "", ""
 
         # 1차: QueryFullProcessImageNameW (가장 빠르고 정확)
         try:
@@ -636,7 +660,8 @@ class AppController:
                     buf = ctypes.create_unicode_buffer(520)
                     size = wintypes.DWORD(len(buf))
                     if kernel32.QueryFullProcessImageNameW(hproc, 0, buf, ctypes.byref(size)):
-                        return pid, os.path.basename(buf.value).lower()
+                        full_path = buf.value.lower()
+                        return pid, os.path.basename(full_path), full_path
                 finally:
                     kernel32.CloseHandle(hproc)
         except Exception:
@@ -655,10 +680,16 @@ class AppController:
             first_line = (res.stdout or "").strip().splitlines()[0]
             if first_line.startswith('"'):
                 exe_name = first_line.split('","')[0].strip('"').lower()
-                return pid, exe_name
+                return pid, exe_name, ""
         except Exception:
             pass
-        return pid, ""
+        return pid, "", ""
+
+    @classmethod
+    def _get_process_info_by_hwnd(cls, hwnd: int) -> Tuple[int, str]:
+        """창 핸들(HWND)의 소유 프로세스 (PID, 소문자 실행파일명) 반환"""
+        pid, exe_name, _ = cls._get_process_path_by_hwnd(hwnd)
+        return pid, exe_name
 
     @staticmethod
     def _has_titlebar_close_button(hwnd: int) -> bool:

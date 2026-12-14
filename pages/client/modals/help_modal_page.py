@@ -158,7 +158,9 @@ class HelpModalPage:
         """
         existing_help = cls.find_help_window(exclude_hwnd=main_page.hwnd)
         if existing_help:
-            return cls(existing_help)
+            modal = cls(existing_help)
+            modal.wait_for_ready(timeout=max(timeout, 15.0))
+            return modal
 
         main_page.bring_to_front()
         target_h, win = main_page._connect_window()
@@ -179,11 +181,47 @@ class HelpModalPage:
         while time.time() - start < timeout:
             help_h = cls.find_help_window(exclude_hwnd=main_page.hwnd)
             if help_h:
-                time.sleep(1.0)  # 웹뷰 렌더링 안정화 대기
-                return cls(help_h)
+                modal = cls(help_h)
+                modal.wait_for_ready(timeout=max(timeout, 15.0))
+                return modal
             time.sleep(0.3)
 
         raise TimeoutError("도움말 모달 창이 제한 시간 내에 열리지 않았습니다.")
+
+    def wait_for_ready(self, timeout: float = 15.0) -> None:
+        """
+        도움말 모달 내부 Chromium 웹뷰 DOM(우측 헤더 타이틀 및 좌측 53개 점검항목 링크)이
+        UIA 트리에 완전히 노출될 때까지 활성화 및 폴링 대기합니다.
+        """
+        self.bring_to_front()
+        deadline = time.time() + timeout
+        last_front_ts = time.time()
+        last_header = ""
+        last_link_count = 0
+
+        while time.time() < deadline:
+            if not self.is_open():
+                time.sleep(0.2)
+                continue
+
+            try:
+                last_header = self.get_header_title()
+                last_link_count = len(self.get_item_links())
+                if last_header and last_link_count >= 53:
+                    time.sleep(0.3)
+                    return
+            except Exception:
+                pass
+
+            if time.time() - last_front_ts >= 2.5:
+                self.bring_to_front()
+                last_front_ts = time.time()
+            time.sleep(0.3)
+
+        raise TimeoutError(
+            f"도움말 모달 웹뷰 DOM 로딩 대기 시간 초과 "
+            f"(header={last_header!r}, links={last_link_count}개)"
+        )
 
     def _get_chrome_widget_hwnd(self) -> Optional[int]:
         """도움말 창 내부 최상위 Chrome_WidgetWin_1 핸들 탐색"""
@@ -350,17 +388,28 @@ class HelpModalPage:
     def toggle_hamburger_menu(self, timeout: float = 5.0) -> None:
         """좌측 상단 햄버거 메뉴(☰) 버튼 클릭 후 네비게이션 접힘/펼침 상태 전환 대기"""
         before_collapsed = self.is_nav_collapsed()
-        target_h, win = self._connect_window()
         menu_btn = None
-        for b in self._safe_descendants(win, control_type="Button"):
+        target_h = None
+
+        find_deadline = time.time() + min(3.0, timeout)
+        while time.time() < find_deadline:
             try:
-                name = (b.element_info.name or "").strip()
-                cls_name = b.element_info.class_name or ""
+                target_h, win = self._connect_window()
+                for b in self._safe_descendants(win, control_type="Button"):
+                    try:
+                        name = (b.element_info.name or "").strip()
+                        cls_name = b.element_info.class_name or ""
+                    except Exception:
+                        continue
+                    if name == "☰" or "menu-btn" in cls_name:
+                        menu_btn = b
+                        break
             except Exception:
-                continue
-            if name == "☰" or "menu-btn" in cls_name:
-                menu_btn = b
+                pass
+            if menu_btn:
                 break
+            self.bring_to_front()
+            time.sleep(0.25)
 
         if not menu_btn:
             raise RuntimeError("좌측 상단 햄버거 메뉴(☰) 버튼을 찾을 수 없습니다.")
@@ -402,7 +451,7 @@ class HelpModalPage:
 
     def get_item_links(self) -> List[Any]:
         """좌측 네비게이션 목록의 53개 항목 하이퍼링크 객체 목록 반환"""
-        for _ in range(3):
+        for attempt in range(3):
             try:
                 links = []
                 for d in self._safe_descendants(control_type="Hyperlink"):
@@ -412,14 +461,17 @@ class HelpModalPage:
                         continue
                     if "lg-link" in cls_name:
                         links.append(d)
-                return links
+                if links:
+                    return links
             except Exception:
-                time.sleep(0.08)
+                pass
+            if attempt < 2:
+                time.sleep(0.15)
         return []
 
     def get_nav_items_texts(self) -> List[str]:
         """좌측 네비게이션 목록에 표시된 항목 텍스트 목록 반환"""
-        for _ in range(3):
+        for attempt in range(3):
             try:
                 items = []
                 for d in self._safe_descendants(control_type="Hyperlink"):
@@ -428,9 +480,12 @@ class HelpModalPage:
                             items.append((d.element_info.name or "").strip())
                     except Exception:
                         continue
-                return items
+                if items:
+                    return items
             except Exception:
-                time.sleep(0.08)
+                pass
+            if attempt < 2:
+                time.sleep(0.15)
         return []
 
     def select_item(self, target: Union[int, str], timeout: float = 5.0) -> str:
@@ -480,7 +535,7 @@ class HelpModalPage:
 
     def get_header_title(self) -> str:
         """우측 상단 현재 선택된 항목의 헤더 타이틀 반환"""
-        for _ in range(4):
+        for attempt in range(4):
             try:
                 for d in self._safe_descendants(control_type="Text"):
                     try:
@@ -492,9 +547,10 @@ class HelpModalPage:
                                 return name
                     except Exception:
                         continue
-                return ""
             except Exception:
-                time.sleep(0.08)
+                pass
+            if attempt < 3:
+                time.sleep(0.15)
         return ""
 
     def get_accordion_buttons(self) -> List[Dict[str, Any]]:
