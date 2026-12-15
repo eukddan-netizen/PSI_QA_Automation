@@ -46,6 +46,51 @@ def get_antivirus_state_map(verify_installed: bool = True) -> Dict[str, str]:
     return {p["name"]: p["state"] for p in products}
 
 
+def get_antivirus_update_map(verify_installed: bool = True) -> Dict[str, str]:
+    """SecurityCenter2 AntivirusProduct에서 {제품명: 'UP_TO_DATE'/'OUT_OF_DATE'} 딕셔너리 반환"""
+    products = query_security_center_products(
+        "AntivirusProduct", verify_installed=verify_installed
+    )
+    return {p["name"]: p.get("update_state", "UP_TO_DATE") for p in products}
+
+
+def find_av_update_state(
+    name_keyword: str,
+    update_map: Optional[Dict[str, str]] = None,
+) -> Optional[str]:
+    """제품명 부분 문자열(대소문자 무시)로 현재 업데이트 상태('UP_TO_DATE'/'OUT_OF_DATE') 조회 (미설치 시 None)"""
+    umap = update_map if update_map is not None else get_antivirus_update_map()
+    kw = name_keyword.lower()
+    for name, ustate in umap.items():
+        if kw in name.lower():
+            return ustate
+    return None
+
+
+def wait_for_av_update_state(
+    name_keyword: str,
+    expected_state: str,
+    timeout: float = 120.0,
+    interval: float = 1.0,
+) -> Dict[str, str]:
+    """
+    SecurityCenter2(AntivirusProduct)에서 특정 백신의 업데이트 상태가
+    기대값('UP_TO_DATE' 또는 'OUT_OF_DATE')이 될 때까지 폴링 대기합니다.
+    """
+    deadline = time.time() + timeout
+    last_map: Dict[str, str] = {}
+    while time.time() < deadline:
+        last_map = get_antivirus_update_map(verify_installed=True)
+        cur = find_av_update_state(name_keyword, last_map)
+        if cur == expected_state:
+            return last_map
+        time.sleep(interval)
+    raise TimeoutError(
+        f"SecurityCenter2 백신 업데이트 상태 대기 시간 초과: target={name_keyword!r}, "
+        f"expected={expected_state!r}, actual_map={last_map}"
+    )
+
+
 def find_av_state(name_keyword: str, state_map: Optional[Dict[str, str]] = None) -> Optional[str]:
     """제품명 부분 문자열(대소문자 무시)로 현재 ON/OFF 상태 조회 (미설치 시 None)"""
     smap = state_map if state_map is not None else get_antivirus_state_map()
@@ -1912,3 +1957,182 @@ def set_alyac_realtime(enabled: bool, timeout: float = 25.0) -> None:
     finally:
         # 트레이 아이콘은 유지하면서 조작이 끝난 알약 메인 창은 항상 닫아 화면 정리
         close_alyac_main_window()
+
+
+def update_alyac_db(timeout: float = 600.0) -> None:
+    """
+    알약(ALYac 3.0) 최신 DB/엔진 업데이트를 실행하고 SecurityCenter2에
+    'UP_TO_DATE'(최신 상태)로 반영될 때까지 대기합니다.
+    1) 이미 최신 상태이면 스킵
+    2) AYUpdate.exe 실행 및 AYMain.exe 홈 화면 확인
+       - 이미 '업데이트 진행 중'(aid='-31981')이면 완료까지 대기
+       - 대기 상태이면 파란색 '업데이트 확인' 카드 버튼(aid='-31928', 약 185x120 우측 카드) 클릭
+    3) 초기 전체 DB 업데이트는 환경(특히 V3 공존 시)에 따라 4~8분 소요될 수 있으므로
+       기본 timeout=600초(10분)로 폴링 대기하며, 완료 즉시 반환합니다.
+    """
+    import win32con
+    import win32gui
+    from core.desktop_utils import bring_window_to_front
+
+    if not is_alyac_installed():
+        raise AntivirusControlError("알약이 설치되어 있지 않아 업데이트를 실행할 수 없습니다.")
+
+    if find_av_update_state(ALYAC_NAME) == "UP_TO_DATE":
+        print(f">>> [{ALYAC_NAME}] 이미 최신 상태(UP_TO_DATE) -> 업데이트 스킵")
+        close_alyac_main_window()
+        return
+
+    alyac_dirs = (
+        Path(r"C:\Program Files\ESTsoft\ALYac"),
+        Path(r"C:\Program Files (x86)\ESTsoft\ALYac"),
+    )
+
+    def _find_alyac_win():
+        for w in Desktop(backend="uia").windows():
+            try:
+                t = (w.window_text() or "").strip()
+                if t in ("ALYac", "알약") or ("알약" in t and "업데이트" in t):
+                    return w
+            except Exception:
+                continue
+        return None
+
+    # 1차: 전용 업데이터(AYUpdate.exe)가 있으면 우선 실행
+    updater_started = False
+    for d in alyac_dirs:
+        updater = d / "AYUpdate.exe"
+        if updater.exists():
+            print(f">>> [{ALYAC_NAME}] 전용 업데이터 실행: {updater}")
+            try:
+                os.startfile(str(updater))
+                updater_started = True
+                break
+            except Exception as exc:
+                print(f">>> [{ALYAC_NAME}] AYUpdate.exe 실행 실패 -> AYMain.exe 폴백 ({exc})")
+
+    # 2차: AYMain.exe 메인 창 열기 (진행 상태 확인 및 미시작 시 '업데이트 확인' 카드 클릭용)
+    win = _find_alyac_win()
+    if win is None:
+        for d in alyac_dirs:
+            for exe_name in ("AYMain.exe", "AYUI.exe"):
+                exe = d / exe_name
+                if exe.exists():
+                    print(f">>> [{ALYAC_NAME}] 메인 창 실행: {exe}")
+                    os.startfile(str(exe))
+                    break
+            else:
+                continue
+            break
+
+        open_deadline = time.time() + 15.0
+        while time.time() < open_deadline:
+            if find_av_update_state(ALYAC_NAME) == "UP_TO_DATE":
+                print(f">>> [{ALYAC_NAME}] 업데이트 완료(UP_TO_DATE) 확인")
+                close_alyac_main_window()
+                return
+            win = _find_alyac_win()
+            if win is not None:
+                break
+            time.sleep(0.5)
+
+    try:
+        clicked_update = False
+        start_ts = time.time()
+        deadline = start_ts + timeout
+        last_log_ts = start_ts
+
+        while time.time() < deadline:
+            if find_av_update_state(ALYAC_NAME) == "UP_TO_DATE":
+                elapsed = int(time.time() - start_ts)
+                print(f">>> [{ALYAC_NAME}] SecurityCenter2 최신 상태(UP_TO_DATE) 반영 완료 ({elapsed}초 소요)")
+                return
+
+            win = _find_alyac_win()
+            status_text = ""
+            if win is not None:
+                try:
+                    # 하단 상태 텍스트 확인 (aid='-31981': '업데이트 진행 중' 또는 '마지막 DB 업데이트 ...')
+                    card_buttons = []
+                    update_btn_by_aid = None
+                    for ctrl in win.descendants():
+                        ct = ctrl.element_info.control_type
+                        nm = (ctrl.element_info.name or "").strip()
+                        aid = (ctrl.element_info.automation_id or "").strip()
+                        if ct == "Text" and (aid == "-31981" or "업데이트" in nm):
+                            status_text = nm
+                        elif ct == "Button":
+                            if aid == "-31928":
+                                update_btn_by_aid = ctrl
+                            else:
+                                r = ctrl.rectangle()
+                                if 150 <= r.width() <= 220 and 90 <= r.height() <= 150:
+                                    card_buttons.append((r.left, ctrl))
+                            if clicked_update and nm in ("확인", "완료") and ctrl.is_enabled():
+                                print(f">>> [{ALYAC_NAME}] 업데이트 완료 버튼 '{nm}' 클릭")
+                                _click_uia_control(ctrl)
+                                time.sleep(1.0)
+
+                    is_updating = "진행 중" in status_text
+                    if is_updating:
+                        clicked_update = True
+
+                    # 아직 업데이트가 시작되지 않았고 3초 이상 지났으면 '업데이트 확인' 파란 카드 클릭
+                    if not clicked_update and (not updater_started or time.time() - start_ts >= 5.0):
+                        target_btn = update_btn_by_aid
+                        if target_btn is None and len(card_buttons) >= 2:
+                            card_buttons.sort(key=lambda x: x[0])
+                            target_btn = card_buttons[1][1]
+                        if target_btn is not None:
+                            try:
+                                bring_window_to_front(win.handle)
+                            except Exception:
+                                pass
+                            print(f">>> [{ALYAC_NAME}] 홈 화면 '업데이트 확인' 카드 버튼 클릭 (BM_CLICK)")
+                            win32gui.PostMessage(target_btn.handle, win32con.BM_CLICK, 0, 0)
+                            clicked_update = True
+                            time.sleep(2.0)
+                except Exception:
+                    pass
+
+            if time.time() - last_log_ts >= 20.0:
+                elapsed = int(time.time() - start_ts)
+                print(
+                    f">>> [{ALYAC_NAME}] 업데이트 완료 대기 중... "
+                    f"(경과 {elapsed}초, 상태={status_text or '확인중'!r})"
+                )
+                last_log_ts = time.time()
+
+            time.sleep(2.0)
+
+        wait_for_av_update_state(ALYAC_NAME, "UP_TO_DATE", timeout=10.0)
+    finally:
+        close_alyac_main_window()
+
+
+def ensure_alyac_outdated(timeout: float = 240.0) -> None:
+    """
+    알약(ALYac)이 '업데이트 필요(OUT_OF_DATE)' 상태가 되도록 보장합니다.
+    - 미설치 상태: 신규 설치 (설치 직후 DB가 구버전이라 OUT_OF_DATE)
+    - 이미 최신 상태(UP_TO_DATE): 제거 후 재설치하여 구버전 상태 재현
+    """
+    if not is_alyac_installed():
+        install_alyac(timeout=timeout)
+    elif find_av_update_state(ALYAC_NAME) == "UP_TO_DATE":
+        print(
+            f">>> [{ALYAC_NAME}] 현재 최신 상태(UP_TO_DATE) -> "
+            "업데이트 필요(OUT_OF_DATE) 상태 재현을 위해 재설치 진행"
+        )
+        uninstall_alyac(timeout=timeout)
+        install_alyac(timeout=timeout)
+    else:
+        print(f">>> [{ALYAC_NAME}] 이미 업데이트 필요(OUT_OF_DATE) 상태 -> 재설치 스킵")
+        return
+
+    try:
+        wait_for_av_update_state(ALYAC_NAME, "OUT_OF_DATE", timeout=15.0, interval=1.0)
+        print(f">>> [{ALYAC_NAME}] 업데이트 필요(OUT_OF_DATE) 상태 확인 완료")
+    except TimeoutError:
+        print(
+            f">>> [경고] 알약 설치 직후 SecurityCenter2 업데이트 상태="
+            f"{get_antivirus_update_map()} (PSI 실제 점검 결과로 최종 확인 진행)"
+        )

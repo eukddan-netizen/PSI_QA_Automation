@@ -344,6 +344,8 @@ def query_security_center_products(
             products.append({
                 "name": name,
                 "state": "ON" if (state & 0x1000) else "OFF",
+                "update_state": "UP_TO_DATE" if (state & 0xFF) == 0 else "OUT_OF_DATE",
+                "product_state": f"0x{state:06X}",
             })
         return products
     except Exception:
