@@ -51,7 +51,28 @@ checks:
     ui_keyword: "바이러스 백신 최신 보안 패치"
     tier: B
     tier_reason: "알약 구버전/최신 패치 상태 및 V3 등 외부 백신 프로그램 설치 환경 구성이 필요함"
-    status: skeleton
+    status: implemented
+    subgroups:
+      - id: check02_defender
+        file: test_01_defender.py
+        marker: check02_defender
+        title: "1. Defender 단독"
+        description: "Windows Defender 단독 최신 상태 및 서버 미존재 백신 점검불가·감점/복구 (29_0001~29_0003)"
+      - id: check02_alyac
+        file: test_02_alyac.py
+        marker: check02_alyac
+        title: "2. 디펜더 + 알약 [메인]"
+        description: "알약 구버전 취약 탐지·서버 정책·알약 업데이트 후 안전 전환 및 점수 연동 (29_0004~29_0008)"
+      - id: check02_multi
+        file: test_03_multi_antivirus.py
+        marker: check02_multi
+        title: "3. 디펜더 + 알약 + V3"
+        description: "복수 백신 혼합 상태 AND 로직·서버 단일/복수 정책·전체 최신·미존재 점검불가 (29_0009~29_0015)"
+      - id: check02_v3
+        file: test_04_v3_lite.py
+        marker: check02_v3
+        title: "4. 디펜더 + V3"
+        description: "V3 단독 최신 상태·서버 V3 지정 안전·서버 알약 지정 점검불가 및 최종 원복 (29_0016~29_0018)"
 
   - id: 3
     marker: check03
