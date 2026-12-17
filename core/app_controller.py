@@ -121,13 +121,32 @@ class AppController:
         if not self.hwnd:
             raise TimeoutError(f"보안점검 창('{self.WINDOW_TITLE}')이 화면에 뜨지 않았습니다.")
 
-        # 4. 전면 활성화
-        self.bring_to_front()
+        # 4~5. 전면 활성화 및 pywinauto 바인딩
+        # (클라이언트 기동 직후 임시/이전 핸들이 재생성되며 Invalid handle이 발생할 수 있어 최대 2회 재바인딩)
+        last_err: Optional[Exception] = None
+        for attempt in range(3):
+            if not self.hwnd or not win32gui.IsWindow(self.hwnd):
+                self.hwnd = self._wait_for_window(timeout=min(10, timeout))
+                if not self.hwnd:
+                    self._double_click_tray_icon()
+                    self.hwnd = self._wait_for_window(timeout=timeout)
+            if not self.hwnd:
+                raise TimeoutError(f"보안점검 창('{self.WINDOW_TITLE}')이 화면에 뜨지 않았습니다.")
 
-        # 5. pywinauto 바인딩
-        self.app = Application(backend="uia").connect(handle=self.hwnd)
-        self.main_window = self.app.window(handle=self.hwnd)
-        return self.main_window
+            self.bring_to_front()
+            try:
+                self.app = Application(backend="uia").connect(handle=self.hwnd)
+                self.main_window = self.app.window(handle=self.hwnd)
+                return self.main_window
+            except RuntimeError as exc:
+                last_err = exc
+                if "Invalid handle" not in str(exc) or attempt == 2:
+                    raise
+                print(f">>> [AppController] 핸들({self.hwnd}) 무효 감지 -> 창 핸들 재탐색 후 재연결 (시도 {attempt + 1}/2)")
+                self.hwnd = None
+                time.sleep(0.8)
+
+        raise last_err if last_err else TimeoutError(f"보안점검 창('{self.WINDOW_TITLE}') 연결 실패")
 
     @staticmethod
     @contextmanager

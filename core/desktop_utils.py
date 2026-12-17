@@ -39,6 +39,11 @@ def bring_window_to_front(hwnd: int) -> bool:
         if fg_tid and fg_tid != cur_tid:
             attached = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
         try:
+            # Windows 11 전경 잠금으로 작업표시줄에서만 깜빡이는 현상을 방지하기 위해
+            # TOPMOST -> NOTOPMOST 토글로 물리적으로 최상단 Z-Order로 끌어올림
+            flags = win32con.SWP_NOMOVE | win32con.SWP_NOSIZE | win32con.SWP_SHOWWINDOW
+            win32gui.SetWindowPos(hwnd, win32con.HWND_TOPMOST, 0, 0, 0, 0, flags)
+            win32gui.SetWindowPos(hwnd, win32con.HWND_NOTOPMOST, 0, 0, 0, 0, flags)
             win32gui.BringWindowToTop(hwnd)
             win32gui.SetForegroundWindow(hwnd)
         finally:
