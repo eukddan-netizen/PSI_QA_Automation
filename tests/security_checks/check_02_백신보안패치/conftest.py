@@ -155,7 +155,7 @@ def psi_client():
         time.sleep(1.5)
         try:
             _start()
-        except TimeoutError:
+        except (TimeoutError, RuntimeError):
             time.sleep(2.0)
             _start()
 

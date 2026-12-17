@@ -5,13 +5,21 @@
 
 import pytest
 
+from common.os_utils import require_admin
 from tests.security_checks.check_01_바이러스백신.antivirus_controller import (
     ALYAC_NAME,
     V3_NAME,
     ensure_alyac_outdated,
+    find_av_update_state,
+    install_alyac,
+    install_v3,
+    is_alyac_installed,
+    is_v3_installed,
+    uninstall_alyac,
     update_alyac_db,
 )
 from tests.security_checks.check_02_백신보안패치.conftest import (
+    AUTO_INSTALL,
     assert_detail_contains,
     prepare_suite,
     run_inspection_and_get_check02,
@@ -29,6 +37,24 @@ def test_010_복수백신_혼합상태_AND로직_및_서버정책_검증(server_
     [29_0011] (V3 최신, 알약 업데이트 필요) + 서버 '알약' 단일 지정 -> 취약 (V3 최신 우회 방지)
     [29_0012] (V3 최신, 알약 업데이트 필요) + 서버 ['AhnLab V3 Lite', '알약'] 복수 지정 -> 취약 (복수 지정 AND 로직)
     """
+    # 직전 test_02_alyac::test_030 직후에는 알약이 최신(UP_TO_DATE)이고 V3가 미설치 상태입니다.
+    # V3를 먼저 설치(약 6분)한 뒤 알약을 제거하면 설치 지연과 보안 문자 대기 시점 지연이 겹치므로,
+    # 알약을 먼저 제거한 뒤 V3 -> 알약 순으로 설치하여 충돌을 줄이고 구버전(OUT_OF_DATE)을 바로 확보합니다.
+    if (
+        AUTO_INSTALL
+        and is_alyac_installed()
+        and not is_v3_installed()
+        and find_av_update_state(ALYAC_NAME) == "UP_TO_DATE"
+    ):
+        require_admin("그룹 3 (디펜더 + 알약 + V3 혼합) 실행에는 Windows 관리자 권한이 필요합니다.")
+        print(
+            f">>> [{ALYAC_NAME}] 최신 상태(UP_TO_DATE) + V3 미설치 감지 -> "
+            "V3 설치 전 알약을 먼저 제거한 뒤 V3 -> 알약 순으로 설치합니다."
+        )
+        uninstall_alyac()
+        install_v3()
+        install_alyac()
+
     prepare_suite(need_v3=True, need_alyac=True, suite_label="그룹 3 (디펜더 + 알약 + V3 혼합)")
     ensure_alyac_outdated()
 

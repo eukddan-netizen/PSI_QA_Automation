@@ -61,5 +61,5 @@ def test_030_서버_알약_단일지정_V3만설치_점검불가(server_session,
         assert res["status"] == "점검불가", f"[29_0018] 기대='점검불가', 실제={res['status']!r}"
         assert_detail_contains(res["detail_text"], "관리자가 지정한", "설치되어 있지 않아")
     finally:
-        set_server_vaccines_and_sync(server_session, psi_client, [])
         schedule_final_av_cleanup()
+        set_server_vaccines_and_sync(server_session, psi_client, [])
