@@ -703,10 +703,16 @@ def dismiss_v3_popups_and_browser() -> int:
                 if "V3 365 클리닉" in title:
                     continue
 
-            # 2) '알약 제거하기' 재시작 확인 모달 (보안 문자 Edit 입력창이 없고 하단 버튼 2개일 때 우측 '취소' 클릭)
-            if title == "알약 제거하기":
+            # 2) '알약 제거하기' 재시작 확인 모달 (제거 완료 상태이거나 '재시작' 문구 포함 시 우측 '취소' 클릭)
+            if "알약 제거하기" in title:
+                win_texts = [
+                    (t.element_info.name or "").strip()
+                    for t in win.descendants(control_type="Text")
+                    if t.element_info.name
+                ]
                 has_edit = len(list(win.descendants(control_type="Edit"))) > 0
-                if not has_edit:
+                is_reboot = any("재시작" in t for t in win_texts) or (not has_edit and not is_alyac_installed())
+                if is_reboot:
                     action_btns = []
                     for b in win.descendants(control_type="Button"):
                         r = b.rectangle()
@@ -981,14 +987,15 @@ def _parse_uninstall_cmd(cmd: str) -> List[str]:
     if not raw:
         return []
     if raw.startswith('"'):
-        return shlex.split(raw, posix=False)
+        return [tok.strip('"') for tok in shlex.split(raw, posix=False) if tok.strip('"')]
     lower = raw.lower()
     exe_idx = lower.find(".exe")
     if exe_idx != -1:
-        exe_path = raw[: exe_idx + 4].strip()
+        exe_path = raw[: exe_idx + 4].strip().strip('"')
         rest = raw[exe_idx + 4 :].strip()
-        return [exe_path] + (shlex.split(rest, posix=False) if rest else [])
-    return shlex.split(raw, posix=False)
+        rest_args = [tok.strip('"') for tok in shlex.split(rest, posix=False)] if rest else []
+        return [exe_path] + rest_args
+    return [tok.strip('"') for tok in shlex.split(raw, posix=False)]
 
 
 def _launch_uninstall_via_appwiz(program_keyword: str, timeout: float = 15.0) -> None:
@@ -1018,13 +1025,20 @@ def _launch_uninstall_via_appwiz(program_keyword: str, timeout: float = 15.0) ->
 
     try:
         bring_window_to_front(win.handle)
-        time.sleep(1.2)
         target_item = None
-        for item in win.descendants(control_type="ListItem"):
-            nm = (item.element_info.name or "").strip()
-            if program_keyword.lower() in nm.lower():
-                target_item = item
+        list_deadline = time.time() + 12.0
+        while time.time() < list_deadline:
+            for item in win.descendants(control_type="ListItem"):
+                try:
+                    nm = (item.element_info.name or "").strip()
+                    if program_keyword.lower() in nm.lower():
+                        target_item = item
+                        break
+                except Exception:
+                    continue
+            if target_item is not None:
                 break
+            time.sleep(0.5)
         if target_item is None:
             raise AntivirusControlError(f"프로그램 및 기능 목록에서 '{program_keyword}' 항목을 찾지 못했습니다.")
 
@@ -1297,6 +1311,56 @@ def install_alyac(timeout: float = 240.0) -> None:
     print(">>> [알약] 설치 및 SecurityCenter2 ON 등록 확인 완료")
 
 
+def _get_process_image_path(pid: int) -> str:
+    """PID에 해당하는 실행 파일의 전체 경로를 반환합니다 (조회 실패 시 빈 문자열)."""
+    import ctypes
+
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    hproc = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not hproc:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(1024)
+        size = ctypes.c_ulong(len(buf))
+        if ctypes.windll.kernel32.QueryFullProcessImageNameW(hproc, 0, buf, ctypes.byref(size)):
+            return buf.value
+        return ""
+    finally:
+        ctypes.windll.kernel32.CloseHandle(hproc)
+
+
+def _is_alyac_uninstaller_window(win, title: str) -> bool:
+    """
+    알약 제거 마법사 / 보안 문자(CAPTCHA) / 재시작 확인 모달 창 여부를 판별합니다.
+    - 알약 3.0 unins000.exe의 보안 문자 창은 frameless `#32770` 다이얼로그로 window_text()가 ''(빈 문자열)이며,
+      자체 보호로 OpenProcess가 차단되거나 임시 경로에서 실행될 수 있으므로
+      제목 + 프로세스명(unins*) + '#32770' 내부 텍스트('알약 제거하기'/'알약제거') 3중으로 식별합니다.
+    """
+    if title in ("ALYac", "알약"):
+        return False
+    if ("알약" in title or "ALYac" in title) and ("제거" in title or "삭제" in title):
+        return True
+    try:
+        img = _get_process_image_path(win.process_id()).lower()
+        if img:
+            fname = Path(img).name
+            if "unins" in fname and ("alyac" in img or "estsoft" in img or "temp" in img):
+                return True
+    except Exception:
+        pass
+    if not title:
+        try:
+            cls = (win.element_info.class_name or "").strip()
+            if cls == "#32770":
+                for t in win.descendants(control_type="Text"):
+                    nm = (t.element_info.name or "").strip()
+                    if "알약 제거하기" in nm or "알약제거" in nm:
+                        return True
+        except Exception:
+            pass
+    return False
+
+
 def uninstall_alyac(timeout: float = 240.0) -> None:
     """
     알약(ALYac) 가시(GUI) 제거 (미설치 상태면 스킵, WinError 5 시 제어판 appwiz.cpl 폴백).
@@ -1325,28 +1389,33 @@ def uninstall_alyac(timeout: float = 240.0) -> None:
     cmd_args = _parse_uninstall_cmd(cmd)
     print(f">>> [알약] 제거 시작: {cmd_args}")
     proc = None
+    used_appwiz = False
     try:
         si = subprocess.STARTUPINFO()
         si.lpDesktop = "WinSta0\\Default"
         proc = subprocess.Popen(cmd_args, startupinfo=si)
-    except PermissionError:
+    except (PermissionError, OSError):
         _launch_uninstall_via_appwiz("알약")
+        used_appwiz = True
         proc = None
 
     captcha_notified = False
+    retried_appwiz = used_appwiz
     brought_hwnds = set()
-    deadline = time.time() + timeout
+    start_ts = time.time()
+    deadline = start_ts + timeout
+    last_progress_log_ts = start_ts
     gone_since: Optional[float] = None
+    completed = False
 
     while time.time() < deadline:
         found_uninstall_win = False
+        acted = False
+        alyac_still_installed = is_alyac_installed()
         for win in Desktop(backend="uia").windows():
             try:
                 title = (win.window_text() or "").strip()
-                # 알약 메인 창('ALYac')은 제외하고 제거/삭제 관련 창만 대상으로 처리
-                if title in ("ALYac", "알약"):
-                    continue
-                if not (("알약" in title or "ALYac" in title) and ("제거" in title or "삭제" in title)):
+                if not _is_alyac_uninstaller_window(win, title):
                     continue
                 if not win32gui.IsWindowVisible(win.handle):
                     continue
@@ -1366,11 +1435,16 @@ def uninstall_alyac(timeout: float = 240.0) -> None:
                     if t.element_info.name
                 ]
                 edits = list(win.descendants(control_type="Edit"))
+                is_alyac_remove_ui = (
+                    "알약 제거하기" in title
+                    or any("알약 제거하기" in t for t in win_texts)
+                )
 
                 # 1) '지금 재시작 하시겠습니까?' 모달 감지 시 반드시 '취소' 클릭 (재부팅 방지!)
+                #    주의: 알약이 아직 설치된 상태에서는 owner-drawn CAPTCHA 창을 재시작 모달로 오인하면 안 됨
                 is_reboot_modal = any("재시작" in t for t in win_texts)
-                if not is_reboot_modal and title == "알약 제거하기" and len(edits) == 0:
-                    # owner-drawn 재시작 모달(Edit 없음 + 하단 버튼 2개) 판별
+                if not is_reboot_modal and is_alyac_remove_ui and len(edits) == 0 and not alyac_still_installed:
+                    # 제거 완료 후 뜨는 owner-drawn 재시작 모달(Edit 없음 + 하단 버튼 2개) 판별
                     action_btns = []
                     for b in win.descendants(control_type="Button"):
                         r = b.rectangle()
@@ -1381,6 +1455,7 @@ def uninstall_alyac(timeout: float = 240.0) -> None:
                         cancel_btn = action_btns[-1][1]
                         print(">>> [알약 제거] 재시작 확인 모달(owner-drawn) -> 우측 '취소' 클릭")
                         win32gui.PostMessage(cancel_btn.handle, win32con.BM_CLICK, 0, 0)
+                        acted = True
                         time.sleep(0.6)
                         continue
 
@@ -1391,6 +1466,7 @@ def uninstall_alyac(timeout: float = 240.0) -> None:
                         if bname in ("취소", "아니요", "아니오", "아니요(N)"):
                             print(f">>> [알약 제거] 재시작 확인 팝업 -> '{bname}' 클릭")
                             _click_uia_control(btn)
+                            acted = True
                             time.sleep(0.5)
                             clicked_cancel = True
                             break
@@ -1404,11 +1480,15 @@ def uninstall_alyac(timeout: float = 240.0) -> None:
                         if len(action_btns) >= 2:
                             print(">>> [알약 제거] 재시작 확인 팝업 -> 우측 '취소' 클릭(BM_CLICK)")
                             win32gui.PostMessage(action_btns[-1][1].handle, win32con.BM_CLICK, 0, 0)
+                            acted = True
                             time.sleep(0.6)
                     continue
 
                 # 2) 보안 문자(CAPTCHA) 화면 감지 시 창을 전면으로 올리고 사용자 입력 대기
-                if (title == "알약 제거하기" and len(edits) > 0) or any("보안 문자" in t for t in win_texts):
+                if (
+                    any("보안 문자" in t for t in win_texts)
+                    or (is_alyac_remove_ui and (len(edits) > 0 or alyac_still_installed))
+                ):
                     if not captcha_notified:
                         bring_window_to_front(win.handle)
                         print(
@@ -1416,6 +1496,7 @@ def uninstall_alyac(timeout: float = 240.0) -> None:
                             "[확인] 버튼을 눌러주세요! (입력 완료까지 대기 중...)\n"
                         )
                         captcha_notified = True
+                        last_progress_log_ts = time.time()
                     continue
 
                 if any("취소" in t for t in win_texts):
@@ -1433,21 +1514,53 @@ def uninstall_alyac(timeout: float = 240.0) -> None:
                     if any(k in bname for k in ("마침", "완료", "제거", "삭제", "다음", "예(Y)", "예", "확인")):
                         print(f">>> [알약 제거 마법사] '{title}' -> {bname!r} 클릭")
                         _click_uia_control(btn)
+                        acted = True
                         time.sleep(0.8)
                         break
             except Exception:
                 continue
 
-        if not found_uninstall_win and not is_alyac_installed():
+        if not found_uninstall_win and not alyac_still_installed:
             if proc is not None and proc.poll() is not None:
+                completed = True
                 break
             if gone_since is None:
                 gone_since = time.time()
             elif time.time() - gone_since >= 3.0:
+                completed = True
                 break
         else:
             gone_since = None
+
+        if not found_uninstall_win and alyac_still_installed and not retried_appwiz and (time.time() - start_ts >= 10.0):
+            print(">>> [알약 제거] 10초 내 제거 창 미감지 -> appwiz.cpl 폴백 제거 시도")
+            retried_appwiz = True
+            try:
+                _launch_uninstall_via_appwiz("알약")
+            except Exception as exc:
+                print(f">>> [경고] appwiz.cpl 폴백 실패: {exc}")
+
+        if acted:
+            last_progress_log_ts = time.time()
+        elif time.time() - last_progress_log_ts >= 30.0:
+            elapsed = int(time.time() - start_ts)
+            if captcha_notified:
+                print(
+                    f">>> [알약 제거] 사용자 보안 문자 입력 / 제거 완료 대기 중... (경과 {elapsed}초)"
+                )
+            elif found_uninstall_win:
+                print(f">>> [알약 제거] 제거 마법사 진행 대기 중... (경과 {elapsed}초)")
+            else:
+                print(f">>> [알약 제거] 제거 창 대기 중... (경과 {elapsed}초)")
+            last_progress_log_ts = time.time()
+
         time.sleep(0.8)
+
+    if not completed:
+        raise TimeoutError(
+            f"알약 제거 마법사 완료 대기 시간 초과 ({timeout}초) — "
+            "보안 문자(CAPTCHA) 입력 또는 제거가 완료되지 않았습니다."
+        )
 
     wait_for_av_state(ALYAC_NAME, None, timeout=60.0)
     # 제거 완료 후 뜨는 '알약 제거하기 (지금 재시작 하시겠습니까?)' 모달은 owner-drawn(name='')이므로
@@ -1458,7 +1571,7 @@ def uninstall_alyac(timeout: float = 240.0) -> None:
         for win in Desktop(backend="uia").windows():
             try:
                 title = (win.window_text() or "").strip()
-                if "알약" in title and "제거" in title:
+                if _is_alyac_uninstaller_window(win, title):
                     found_modal = True
                     action_btns = []
                     for b in win.descendants(control_type="Button"):
