@@ -1065,26 +1065,77 @@ def _launch_uninstall_via_appwiz(program_keyword: str, timeout: float = 15.0) ->
             pass
 
 
+def _has_v3_uninstall_window() -> bool:
+    """현재 화면에 'AhnLab V3 Lite 제거' 마법사 창이 열려 있는지 확인"""
+    import win32gui
+
+    for win in Desktop(backend="uia").windows():
+        try:
+            title = (win.window_text() or "").strip()
+            if "제거" not in title or ("V3" not in title and "AhnLab" not in title):
+                continue
+            if "popup -" in title.lower() or "V3 365 클리닉" in title:
+                continue
+            if win32gui.IsWindowVisible(win.handle):
+                return True
+        except Exception:
+            continue
+    return False
+
+
 def uninstall_v3(timeout: float = 240.0) -> None:
     """AhnLab V3 Lite 가시(GUI) 제거 (미설치 상태면 스킵)"""
     if not is_v3_installed():
         print(">>> [V3] 미설치 상태 -> 제거 스킵")
         return
-    entry = _find_uninstall_entry(("AhnLab V3 Lite", "V3 Lite"))
-    if not entry:
-        raise AntivirusControlError("V3 Lite 제거 정보를 레지스트리에서 찾을 수 없습니다.")
-    cmd = entry.get("UninstallString") or entry.get("QuietUninstallString")
-    if not cmd:
-        raise AntivirusControlError(f"V3 Lite UninstallString 비어 있음: {entry}")
 
     dismiss_v3_popups_and_browser()
-    cmd_args = _parse_uninstall_cmd(cmd)
-    print(f">>> [V3] 가시(GUI) 제거 시작: {cmd_args}")
-    try:
-        proc = subprocess.Popen(cmd_args)
-    except PermissionError:
-        _launch_uninstall_via_appwiz("AhnLab V3 Lite")
-        proc = None
+
+    proc = None
+    if _has_v3_uninstall_window():
+        print(">>> [V3] 기존 제거 마법사 창 감지 -> 중복 실행 없이 제거 완료 대기 합류")
+    else:
+        entry = _find_uninstall_entry(("AhnLab V3 Lite", "V3 Lite"))
+        if not entry:
+            # WSC에만 일시적으로 남아 있는 경우 최대 15초 정리 대기
+            wait_end = time.time() + 15.0
+            while time.time() < wait_end:
+                if not is_v3_installed():
+                    print(">>> [V3] 제거 완료 반영 확인 -> 스킵")
+                    return
+                time.sleep(0.5)
+            raise AntivirusControlError("V3 Lite 제거 정보를 레지스트리에서 찾을 수 없습니다.")
+        cmd = entry.get("UninstallString") or entry.get("QuietUninstallString")
+        if not cmd:
+            raise AntivirusControlError(f"V3 Lite UninstallString 비어 있음: {entry}")
+
+        cmd_args = _parse_uninstall_cmd(cmd)
+        print(f">>> [V3] 가시(GUI) 제거 시작: {cmd_args}")
+        try:
+            proc = subprocess.Popen(cmd_args)
+        except PermissionError:
+            _launch_uninstall_via_appwiz("AhnLab V3 Lite")
+            proc = None
+        except FileNotFoundError:
+            print(
+                f">>> [V3] 제거 실행 파일이 이미 삭제됨({cmd_args[0]}) "
+                "-> 진행 중인 제거 완료 또는 잔여 등록 정리 대기"
+            )
+            if not _has_v3_uninstall_window():
+                wait_end = time.time() + 15.0
+                while time.time() < wait_end:
+                    if not is_v3_installed():
+                        print(">>> [V3] 미설치(제거 완료) 상태 확인 -> 스킵")
+                        return
+                    if _has_v3_uninstall_window():
+                        break
+                    time.sleep(0.5)
+                if not _has_v3_uninstall_window():
+                    if not is_v3_installed():
+                        return
+                    # Uninst.exe가 없는데 레지스트리만 잔존한 경우: appwiz.cpl 폴백 시도
+                    _launch_uninstall_via_appwiz("AhnLab V3 Lite")
+            proc = None
 
     if proc is not None:
         _drive_wizard_until_exit(

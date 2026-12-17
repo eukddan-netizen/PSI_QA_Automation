@@ -336,6 +336,9 @@ export function useRunStream(): UseRunStreamResult {
           finished_at: data.finished_at,
           active_nodeid: null,
           summary: data.summary,
+          cases: prev.cases.map((c) =>
+            c.status === 'running' ? { ...c, status: 'pending' } : c
+          ),
         }
       })
       setRunner((prev) => ({ ...prev, is_running: false, active_run_id: null }))
