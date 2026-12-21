@@ -91,8 +91,34 @@ checks:
     title: "4. 한글 프로그램 최신 보안 패치 점검"
     ui_keyword: "한글 프로그램 최신 보안 패치"
     tier: B
-    tier_reason: "한컴오피스 한글 2022/2024 구버전 설치 및 패치 마법사 실행·재부팅 검증 환경이 필요함"
-    status: skeleton
+    tier_reason: "한컴오피스 한글 2024 구버전 설치·업데이트·제거 및 서버 /openDebug 자체 업데이트 옵션 연동이 필요함"
+    status: implemented
+    subgroups:
+      - id: check04_not_installed
+        file: test_01_not_installed.py
+        marker: check04_not_installed
+        title: "1. 한글 미설치"
+        description: "한글 미설치 기본 안전 상태 및 '상세보기' 전용 검증 (31_0001)"
+      - id: check04_detect
+        file: test_02_hwp2024_detect.py
+        marker: check04_detect
+        title: "2. 한글 2024 취약 탐지"
+        description: "한글 2024 신규 설치 직후 구버전 취약 탐지 및 감점 점수 연동 (31_0002~31_0003)"
+      - id: check04_updater
+        file: test_03_hancom_updater.py
+        marker: check04_updater
+        title: "3. 한컴 업데이터 조치 (옵션 ON)"
+        description: "/openDebug 134217728 ON/OFF 색상 전환, 한컴 업데이터 열기·취소·실제 패치 안전 전환 (31_0004~31_0008)"
+      - id: check04_agent
+        file: test_04_agent_patch.py
+        marker: check04_agent
+        title: "4. 에이전트 패치 조치 [디폴트]"
+        description: "설치 확인 창 취소, 패치 마법사 실행·중도 취소, 완료(미재부팅)·안전 전환 및 가점 (31_0009~31_0013)"
+      - id: check04_cleanup
+        file: test_05_cleanup.py
+        marker: check04_cleanup
+        title: "5. 한글 2024 삭제 및 원복"
+        description: "한글 2024 완전 제거 후 재점검 미설치 안전 원복 검증 (31_0014)"
 
   - id: 5
     marker: check05
