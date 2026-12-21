@@ -2,20 +2,24 @@
 PSI 관리자 웹 콘솔 디버그 모드 (/openDebug) Playwright Page Object
 - /openDebug 비밀번호 게이트 인증 (기본 pw: itstation)
 - 상단 탭 '배포서버 옵션 관리' 진입
-- flagCode 열 특정 코드(예: 134217728 - PC보안점검 조치 시 프로그램 자체 업데이트 진행) 상태 조회 및 ON/OFF 제어
+- 테이블 컬럼 구조:
+  * 0: Code, 1: driveCode, 2: flagCode, 3: flagCode2, 4: flagCode3,
+    5: flagCode4, 6: flagCode5, 7: flagCode6, 8: flagCode7, 9: flagCode8, ...
+- 지정 (code, col_idx) 셀의 상태 조회 및 ON/OFF 제어
   * 미적용(OFF): 백색 (bg-yellow/bg-blue/bg-red 클래스 없음)
   * ON 클릭(저장 전): 파란색 (bg-blue-*)
   * ON 저장 완료: 노란색 (bg-yellow-*)
   * OFF 클릭(저장 전): 빨간색 (bg-red-*)
   * OFF 저장 완료: 백색 (bg-yellow/bg-blue/bg-red 클래스 없음)
-- preserve_deploy_option 컨텍스트 매니저로 테스트 종료/예외 시 원래 상태 자동 원복
+- preserve_deploy_options / preserve_self_update_option 컨텍스트 매니저로
+  테스트 종료/예외 시 원래 상태 자동 원복
 """
 
 from __future__ import annotations
 
 from contextlib import contextmanager
 import time
-from typing import Dict, Iterator, Optional, Tuple
+from typing import Dict, Iterator, List, Sequence, Tuple
 from playwright.sync_api import Locator, Page
 
 from pages.server.base_page import AdminBasePage
@@ -27,9 +31,36 @@ class AdminOpenDebugPage(AdminBasePage):
     OPEN_DEBUG_URL = f"{AdminBasePage.BASE_URL}/openDebug"
     DEFAULT_DEBUG_PASSWORD = "itstation"
 
-    # 배포서버 옵션 flagCode: PC보안점검 조치 시 해당 프로그램의 자체 업데이트를 진행하도록 설정
+    # 배포서버 옵션 테이블 컬럼 인덱스
+    COL_CODE = 0
+    COL_DRIVE_CODE = 1
+    COL_FLAG_CODE = 2
+    COL_FLAG_CODE2 = 3
+    COL_FLAG_CODE3 = 4
+    COL_FLAG_CODE4 = 5
+    COL_FLAG_CODE5 = 6
+    COL_FLAG_CODE6 = 7
+
+    # 4번 점검(한글 보안 패치) 옵션: PC보안점검 조치 시 해당 프로그램의 자체 업데이트를 진행하도록 설정
     FLAG_SELF_UPDATE_CODE = "134217728"
-    FLAG_SELF_UPDATE_COL_IDX = 2  # 0: Code, 1: driveCode, 2: flagCode
+    FLAG_SELF_UPDATE_COL_IDX = COL_FLAG_CODE
+
+    # 5번 점검(로그인 암호 안전성) 관련 배포서버 옵션
+    # - flagCode(col 2) 256: PC보안점검 암호 저장 사용
+    FLAG_SAVE_PASSWORD_CODE = "256"
+    FLAG_SAVE_PASSWORD_COL_IDX = COL_FLAG_CODE
+
+    # - flagCode6(col 7) 1: 보안점검 패스워드 제한 8자리 변경
+    FLAG_PW_MIN_LEN_8_CODE = "1"
+    FLAG_PW_MIN_LEN_8_COL_IDX = COL_FLAG_CODE6
+
+    # - flagCode3(col 4) 1073741824: 보안점검 패스워드검사에서 아이디 포함여부 검사X
+    FLAG_PW_SKIP_USERNAME_CODE = "1073741824"
+    FLAG_PW_SKIP_USERNAME_COL_IDX = COL_FLAG_CODE3
+
+    # - flagCode3(col 4) 67108864: 보안점검 패스워드 항목 조치 사용자 계정으로 변경 (Windows 로그인 옵션 열기)
+    FLAG_PW_WIN_LOGIN_ACTION_CODE = "67108864"
+    FLAG_PW_WIN_LOGIN_ACTION_COL_IDX = COL_FLAG_CODE3
 
     def __init__(self, page: Page):
         super().__init__(page)
@@ -163,11 +194,8 @@ class AdminOpenDebugPage(AdminBasePage):
         if "bg-red" in cls_l or "bg-rose" in cls_l or "bg-pink" in cls_l:
             return "red"
 
-        # Tailwind 클래스가 아닌 인라인/RGB 색상 폴백 판별
         if bg_l and bg_l not in ("rgba(0, 0, 0, 0)", "transparent", "rgb(255, 255, 255)"):
-            # oklch / rgb 판별 (노랑/파랑/빨강)
             if "oklch" in bg_l:
-                # hue 각도 추출: oklch(L C H)
                 try:
                     parts = bg_l.split("(")[1].split(")")[0].split()
                     if len(parts) >= 3:
@@ -220,7 +248,6 @@ class AdminOpenDebugPage(AdminBasePage):
         save_btn.click()
         self.page.wait_for_timeout(300)
 
-        # 확인/알림 모달 처리 (최대 2단계; 하단 고정 div.fixed '저장' 바 오클릭 방지를 위해 '저장' 제외)
         for idx in range(2):
             res = self._click_any_modal_button(
                 ("확인", "예", "닫기"),
@@ -236,90 +263,139 @@ class AdminOpenDebugPage(AdminBasePage):
             )
         self.wait_for_loading_clear(timeout=10.0)
 
-    def get_self_update_option_state(self) -> Dict[str, str]:
-        """flagCode 134217728 (자체 업데이트 진행 설정)의 현재 셀 상태 조회"""
+    # ------------------------------------------------------------------
+    # 범용 배포서버 옵션 조회 / 설정 / 백업·원복 메서드
+    # ------------------------------------------------------------------
+    def get_deploy_option_state(self, code: str, col_idx: int) -> Dict[str, str]:
+        """임의의 (code, col_idx) 배포서버 옵션 셀의 현재 상태 조회"""
         self.open_deploy_options_tab()
-        info = self.get_option_cell_info(self.FLAG_SELF_UPDATE_CODE, self.FLAG_SELF_UPDATE_COL_IDX)
+        info = self.get_option_cell_info(code, col_idx)
         print(
-            f">>> [관리자 웹 /openDebug] flagCode {self.FLAG_SELF_UPDATE_CODE} 현재 상태: "
-            f"color={info['color']!r}, text={info['text']!r}, class={info['className']!r}"
+            f">>> [관리자 웹 /openDebug] (col={col_idx}, code={code}) 현재 상태: "
+            f"color={info['color']!r}, text={info['text']!r}"
         )
         return info
 
-    def is_self_update_enabled(self) -> bool:
-        """flagCode 134217728이 현재 적용(노란색, ON) 상태인지 반환"""
-        info = self.get_self_update_option_state()
+    def is_deploy_option_enabled(self, code: str, col_idx: int) -> bool:
+        """지정된 (code, col_idx) 옵션이 현재 적용(노란색, ON) 상태인지 반환"""
+        info = self.get_deploy_option_state(code, col_idx)
         return info["color"] == "yellow"
 
-    def set_self_update_option(self, enabled: bool, timeout: float = 10.0) -> Tuple[str, str, str]:
+    def set_deploy_option(
+        self,
+        code: str,
+        col_idx: int,
+        enabled: bool,
+        timeout: float = 10.0,
+    ) -> Tuple[str, str, str]:
         """
-        flagCode 134217728(PC보안점검 조치 시 자체 업데이트 진행)을 ON(노란색) 또는 OFF(백색)으로 설정합니다.
+        지정된 (code, col_idx) 배포서버 옵션을 ON(노란색) 또는 OFF(백색)으로 설정합니다.
         반환값: (변경 전 색상, 클릭 직후 저장 전 색상, 저장 후 최종 색상)
         - 이미 목표 상태이면 (현재색, 현재색, 현재색)을 반환합니다.
         """
         self.open_deploy_options_tab()
-        before = self.get_option_cell_info(self.FLAG_SELF_UPDATE_CODE, self.FLAG_SELF_UPDATE_COL_IDX)
+        before = self.get_option_cell_info(code, col_idx)
         before_color = before["color"]
         target_final_color = "yellow" if enabled else "white"
         expected_pending_color = "blue" if enabled else "red"
 
         if before_color == target_final_color:
             print(
-                f">>> [관리자 웹 /openDebug] flagCode {self.FLAG_SELF_UPDATE_CODE} 이미 목표 상태"
-                f"(enabled={enabled}, color={before_color}) -> 변경 생략"
+                f">>> [관리자 웹 /openDebug] (col={col_idx}, code={code}, {before['text']!r}) "
+                f"이미 목표 상태(enabled={enabled}, color={before_color}) -> 변경 생략"
             )
             return before_color, before_color, before_color
 
-        cell = self._get_option_cell(self.FLAG_SELF_UPDATE_CODE, self.FLAG_SELF_UPDATE_COL_IDX)
+        cell = self._get_option_cell(code, col_idx)
         cell.scroll_into_view_if_needed()
         cell.click()
         self.page.wait_for_timeout(250)
 
-        clicked_info = self.get_option_cell_info(self.FLAG_SELF_UPDATE_CODE, self.FLAG_SELF_UPDATE_COL_IDX)
+        clicked_info = self.get_option_cell_info(code, col_idx)
         clicked_color = clicked_info["color"]
         print(
-            f">>> [관리자 웹 /openDebug] flagCode {self.FLAG_SELF_UPDATE_CODE} 클릭 직후: "
+            f">>> [관리자 웹 /openDebug] (col={col_idx}, code={code}) 클릭 직후: "
             f"{before_color} -> {clicked_color} (기대={expected_pending_color}, class={clicked_info['className']!r})"
         )
 
-        # 저장 버튼 클릭
         self._click_save_and_dismiss_modals()
 
-        # 저장 후 최종 색상(노란색 또는 백색) 반영 대기
         deadline = time.time() + timeout
         final_color = clicked_color
         while time.time() < deadline:
-            cur = self.get_option_cell_info(self.FLAG_SELF_UPDATE_CODE, self.FLAG_SELF_UPDATE_COL_IDX)
+            cur = self.get_option_cell_info(code, col_idx)
             final_color = cur["color"]
             if final_color == target_final_color:
                 print(
-                    f">>> [관리자 웹 /openDebug] flagCode {self.FLAG_SELF_UPDATE_CODE} 저장 완료: "
+                    f">>> [관리자 웹 /openDebug] (col={col_idx}, code={code}) 저장 완료: "
                     f"{before_color} -> {clicked_color} -> {final_color}"
                 )
                 return before_color, clicked_color, final_color
             self.page.wait_for_timeout(250)
 
         raise TimeoutError(
-            f"/openDebug flagCode {self.FLAG_SELF_UPDATE_CODE} 저장 후 기대 색상({target_final_color!r}) "
+            f"/openDebug (col={col_idx}, code={code}) 저장 후 기대 색상({target_final_color!r}) "
             f"반영 시간 초과 (실제={final_color!r}, 클릭직후={clicked_color!r})"
         )
 
     @contextmanager
-    def preserve_self_update_option(self) -> Iterator[bool]:
+    def preserve_deploy_options(
+        self,
+        options: Sequence[Tuple[str, int, str]],
+    ) -> Iterator[Dict[Tuple[str, int], bool]]:
         """
-        진입 시 flagCode 134217728의 원래 ON/OFF 상태를 백업하고,
-        블록 종료 시(예외 발생 포함) 반드시 원래 상태로 원복합니다.
+        여러 배포서버 옵션 [(code, col_idx, label), ...]의 원래 ON/OFF 상태를 백업하고,
+        블록 종료 시(예외 발생 포함) 반드시 모두 원래 상태로 원복합니다.
         """
-        original_enabled = self.is_self_update_enabled()
-        print(f">>> [관리자 웹 /openDebug] 원래 자체 업데이트 옵션(134217728) 백업: enabled={original_enabled}")
+        self.open_deploy_options_tab()
+        originals: Dict[Tuple[str, int], bool] = {}
+        for code, col_idx, label in options:
+            info = self.get_option_cell_info(code, col_idx)
+            is_on = info["color"] == "yellow"
+            originals[(code, col_idx)] = is_on
+            print(
+                f">>> [관리자 웹 /openDebug] 원래 옵션 백업 [{label}] "
+                f"(col={col_idx}, code={code}): enabled={is_on}"
+            )
         try:
-            yield original_enabled
+            yield originals
         finally:
-            try:
-                print(
-                    f">>> [관리자 웹 /openDebug] 자체 업데이트 옵션(134217728) 원복 시작: "
-                    f"enabled={original_enabled}"
-                )
-                self.set_self_update_option(original_enabled)
-            except Exception as exc:
-                print(f">>> [경고] /openDebug 옵션 원복 중 오류: {exc}")
+            for code, col_idx, label in options:
+                orig_enabled = originals[(code, col_idx)]
+                try:
+                    print(
+                        f">>> [관리자 웹 /openDebug] 옵션 원복 [{label}] "
+                        f"(col={col_idx}, code={code}) -> enabled={orig_enabled}"
+                    )
+                    self.set_deploy_option(code, col_idx, orig_enabled)
+                except Exception as exc:
+                    print(f">>> [경고] /openDebug 옵션 원복 중 오류 [{label}]: {exc}")
+
+    # ------------------------------------------------------------------
+    # 4번 점검(자체 업데이트) 기존 호환 래퍼 메서드
+    # ------------------------------------------------------------------
+    def get_self_update_option_state(self) -> Dict[str, str]:
+        """flagCode 134217728 (자체 업데이트 진행 설정)의 현재 셀 상태 조회"""
+        return self.get_deploy_option_state(self.FLAG_SELF_UPDATE_CODE, self.FLAG_SELF_UPDATE_COL_IDX)
+
+    def is_self_update_enabled(self) -> bool:
+        """flagCode 134217728이 현재 적용(노란색, ON) 상태인지 반환"""
+        return self.is_deploy_option_enabled(self.FLAG_SELF_UPDATE_CODE, self.FLAG_SELF_UPDATE_COL_IDX)
+
+    def set_self_update_option(self, enabled: bool, timeout: float = 10.0) -> Tuple[str, str, str]:
+        """flagCode 134217728(PC보안점검 조치 시 자체 업데이트 진행) ON/OFF 설정"""
+        return self.set_deploy_option(
+            self.FLAG_SELF_UPDATE_CODE,
+            self.FLAG_SELF_UPDATE_COL_IDX,
+            enabled=enabled,
+            timeout=timeout,
+        )
+
+    @contextmanager
+    def preserve_self_update_option(self) -> Iterator[bool]:
+        """flagCode 134217728 원래 상태 백업 및 종료 시 자동 원복"""
+        opts: List[Tuple[str, int, str]] = [
+            (self.FLAG_SELF_UPDATE_CODE, self.FLAG_SELF_UPDATE_COL_IDX, "자체 업데이트 진행"),
+        ]
+        with self.preserve_deploy_options(opts) as originals:
+            yield originals[(self.FLAG_SELF_UPDATE_CODE, self.FLAG_SELF_UPDATE_COL_IDX)]

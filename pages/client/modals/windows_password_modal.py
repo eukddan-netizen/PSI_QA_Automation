@@ -1,13 +1,15 @@
 """
 보안점검 실행 시 노출되는 '윈도우 로그인 암호를 입력해 주세요' 모달 처리 헬퍼
 - 점검 시작 / 재점검 시 Windows 로그인 암호 입력 모달이 감지되면
-  지정된 암호를 입력하고 '확인' 버튼을 클릭하여 점검이 정상 진행되도록 합니다.
+  지정된 암호를 입력하고 '확인' 버튼을 클릭하거나 '건너뛰기'를 선택할 수 있습니다.
+- 5번 점검(로그인 암호 안전성)에서 오입력 에러 메시지, 건너뛰기, 빈 암호 입력,
+  암호 저장 ON/OFF 모달 노출 여부 검증을 위한 세부 제어 함수를 함께 제공합니다.
 """
 
 import ctypes
 import os
 import time
-from typing import Optional
+from typing import Optional, Tuple
 import win32con
 import win32gui
 from pywinauto import Application
@@ -63,17 +65,13 @@ def _post_text(target_h: int, text: str) -> None:
         time.sleep(0.01)
 
 
-def handle_windows_password_modal_if_present(
-    hwnd: int,
-    password: Optional[str] = None,
-) -> bool:
+def _inspect_modal_elements(hwnd: int) -> Tuple[int, bool, Optional[object], Optional[object], Optional[object], str]:
     """
-    '윈도우 로그인 암호를 입력해 주세요' 모달이 화면에 노출되어 있으면
-    암호를 입력하고 '확인' 버튼을 클릭한 뒤 True를 반환합니다.
-    모달이 없으면 즉시 False를 반환합니다.
+    모달 UIA 요소 일괄 조회.
+    반환: (target_h, is_open, edit_elem, confirm_btn, skip_btn, error_text)
     """
     if not hwnd or not win32gui.IsWindow(hwnd):
-        return False
+        return 0, False, None, None, None, ""
 
     target_h = _resolve_target_hwnd(hwnd)
     try:
@@ -81,11 +79,13 @@ def handle_windows_password_modal_if_present(
         win = app.window(handle=target_h)
         descendants = win.descendants()
     except Exception:
-        return False
+        return target_h, False, None, None, None, ""
 
     has_modal_title = False
     edit_elem = None
     confirm_btn = None
+    skip_btn = None
+    error_text = ""
 
     for d in descendants:
         try:
@@ -94,19 +94,73 @@ def handle_windows_password_modal_if_present(
         except Exception:
             continue
 
-        if ct == "Text" and _MODAL_TITLE_KEYWORD in name:
-            has_modal_title = True
-        elif ct == "Edit":
+        if ct == "Text":
+            if _MODAL_TITLE_KEYWORD in name:
+                has_modal_title = True
+            elif any(
+                kw in name
+                for kw in ("일치하지 않습니다", "올바르지 않습니다", "만료되었습니다", "실패", "⚠️")
+            ):
+                error_text = name
+        elif ct == "Edit" and edit_elem is None:
             edit_elem = d
-        elif ct == "Button" and name == "확인":
-            confirm_btn = d
+        elif ct == "Button":
+            if name == "확인" and confirm_btn is None:
+                confirm_btn = d
+            elif "건너뛰기" in name and skip_btn is None:
+                skip_btn = d
 
-    if not has_modal_title or edit_elem is None or confirm_btn is None:
+    is_open = bool(has_modal_title and edit_elem is not None and confirm_btn is not None)
+    return target_h, is_open, edit_elem, confirm_btn, skip_btn, error_text
+
+
+def is_windows_password_modal_open(hwnd: int) -> bool:
+    """'윈도우 로그인 암호를 입력해 주세요' 모달이 현재 화면에 열려 있는지 반환"""
+    _, is_open, _, _, _, _ = _inspect_modal_elements(hwnd)
+    return is_open
+
+
+def wait_for_windows_password_modal(hwnd: int, timeout: float = 10.0) -> bool:
+    """암호 입력 모달이 열릴 때까지 대기하고 열리면 True, 미노출 시 False 반환"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if is_windows_password_modal_open(hwnd):
+            return True
+        time.sleep(0.2)
+    return False
+
+
+def get_windows_password_modal_error(hwnd: int) -> str:
+    """암호 입력 모달 내 경고/에러 메시지 텍스트 반환 (없으면 빈 문자열)"""
+    _, is_open, _, _, _, err = _inspect_modal_elements(hwnd)
+    return err if is_open else ""
+
+
+def click_windows_password_skip(hwnd: int) -> bool:
+    """암호 입력 모달에서 '건너뛰기' 버튼을 클릭합니다."""
+    target_h, is_open, _, _, skip_btn, _ = _inspect_modal_elements(hwnd)
+    if not is_open or skip_btn is None:
         return False
 
-    pwd = DEFAULT_WINDOWS_PASSWORD if password is None else password
-    print(">>> [WindowsPasswordModal] '윈도우 로그인 암호를 입력해 주세요' 모달 감지 -> 암호 입력 및 확인 진행")
+    print(">>> [WindowsPasswordModal] '건너뛰기' 버튼 클릭")
+    try:
+        skip_btn.invoke()
+    except Exception:
+        _post_click(target_h, skip_btn)
+    time.sleep(0.4)
+    return True
 
+
+def submit_windows_password(hwnd: int, password: str) -> bool:
+    """
+    암호 입력 모달에 지정된 문자열(빈 문자열 포함)을 입력하고 '확인' 버튼을 클릭합니다.
+    모달이 열려 있지 않으면 False를 반환합니다.
+    """
+    target_h, is_open, edit_elem, confirm_btn, _, _ = _inspect_modal_elements(hwnd)
+    if not is_open or edit_elem is None or confirm_btn is None:
+        return False
+
+    print(f">>> [WindowsPasswordModal] 암호 입력(길이={len(password)}) 및 '확인' 클릭")
     try:
         edit_elem.set_focus()
     except Exception:
@@ -119,14 +173,14 @@ def handle_windows_password_modal_if_present(
     except Exception:
         cur_val = ""
 
-    if cur_val:
-        _post_key(target_h, win32con.VK_END)
-        for _ in range(len(cur_val) + 4):
-            _post_key(target_h, win32con.VK_BACK)
-        time.sleep(0.05)
+    del_count = max(len(cur_val) + 4, 24)
+    _post_key(target_h, win32con.VK_END)
+    for _ in range(del_count):
+        _post_key(target_h, win32con.VK_BACK)
+    time.sleep(0.05)
 
-    if pwd:
-        _post_text(target_h, pwd)
+    if password:
+        _post_text(target_h, password)
         time.sleep(0.15)
 
     try:
@@ -136,3 +190,16 @@ def handle_windows_password_modal_if_present(
 
     time.sleep(0.5)
     return True
+
+
+def handle_windows_password_modal_if_present(
+    hwnd: int,
+    password: Optional[str] = None,
+) -> bool:
+    """
+    '윈도우 로그인 암호를 입력해 주세요' 모달이 화면에 노출되어 있으면
+    암호를 입력하고 '확인' 버튼을 클릭한 뒤 True를 반환합니다.
+    모달이 없으면 즉시 False를 반환합니다.
+    """
+    pwd = DEFAULT_WINDOWS_PASSWORD if password is None else password
+    return submit_windows_password(hwnd, pwd)
