@@ -127,8 +127,39 @@ checks:
     title: "5. 로그인 암호 안전성 점검"
     ui_keyword: "로그인 암호 안전성"
     tier: B
-    tier_reason: "실제 Windows 로그인 암호 변경 및 앱 내 암호 입력/조치 모달의 다중 조합 상호작용이 필요함"
-    status: skeleton
+    tier_reason: "실제 Windows 로그인 암호 변경, 암호 입력/변경 모달 다중 조합 및 /openDebug 서버 옵션 4종 연동이 필요함"
+    status: implemented
+    subgroups:
+      - id: check05_modal
+        file: test_01_modal_and_skip.py
+        marker: check05_modal
+        title: "1. 암호 입력 모달 및 건너뛰기"
+        description: "오입력 인증 실패, 건너뛰기(점검불가+감점), 빈 암호(취약), 암호 저장(flagCode:256) ON·PW변경 재노출·OFF (32_0001~32_0007)"
+      - id: check05_default
+        file: test_02_default_policy.py
+        marker: check05_default
+        title: "2. 기본 9자 정책 (안전/취약)"
+        description: "3종 4개·4종·공백 안전, 8자 길이부족·우선순위·감점, 2종 6개·1종 4개 조합부족 취약 (32_0008~32_0017)"
+      - id: check05_len8
+        file: test_03_min_length_8.py
+        marker: check05_len8
+        title: "3. 서버 옵션: 최소 8자 정책"
+        description: "/openDebug flagCode6:1 ON/OFF 전환, 8자 3종 안전 / 7자 3종 취약 / 8자 2종 취약 비교 (32_0018~32_0022)"
+      - id: check05_username
+        file: test_04_username_check.py
+        marker: check05_username
+        title: "4. 서버 옵션: 아이디 포함 검사"
+        description: "/openDebug flagCode3:1073741824 OFF 포함취약·대소문자구별·우선순위 vs ON 생략 안전 비교 (32_0023~32_0028)"
+      - id: check05_action
+        file: test_05_remediation_and_modal.py
+        marker: check05_action
+        title: "5. 조치 3종 및 암호 변경 창"
+        description: "암호 점검 다시 시작, 제품 암호 변경 창 유효성 차단·실제 안전 변경, Windows 로그인 옵션(flagCode3:67108864) (32_0029~32_0037)"
+      - id: check05_cleanup
+        file: test_06_cleanup.py
+        marker: check05_cleanup
+        title: "6. 종료 및 환경 원복"
+        description: "계정 비밀번호 47tfhn 원복 및 서버 옵션 복구·정상 인증 검증 (32_0038)"
 
   - id: 6
     marker: check06
