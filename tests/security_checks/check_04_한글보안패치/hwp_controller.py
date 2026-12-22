@@ -382,13 +382,51 @@ def _is_reboot_dialog(title: str, body_text: str) -> bool:
     return any(kw in combined for kw in _REBOOT_PROMPT_KEYWORDS)
 
 
+_EXCLUDED_WINDOW_PROCS = (
+    "antigravity",
+    "code",
+    "takeeper",
+    "chrome",
+    "msedge",
+    "firefox",
+    "explorer",
+    "powershell",
+    "pwsh",
+    "cmd",
+    "windowsterminal",
+    "python",
+)
+_EXCLUDED_WINDOW_TITLE_KEYWORDS = (
+    "antigravity",
+    "visual studio code",
+    "내pc보안점검",
+    "takeeper",
+    "chrome",
+    "edge",
+    "파일 탐색기",
+    "powershell",
+)
+
+
+def _is_excluded_window(title: str, process_name: str) -> bool:
+    """IDE/브라우저/탐색기/터미널/보안점검 앱 등 설치·제거 마법사가 아닌 창을 제외합니다."""
+    pname_l = (process_name or "").lower()
+    if any(ex in pname_l for ex in _EXCLUDED_WINDOW_PROCS):
+        return True
+    tl = (title or "").lower()
+    if any(kw in tl for kw in _EXCLUDED_WINDOW_TITLE_KEYWORDS):
+        return True
+    return False
+
+
 def _drive_wix_install_wizard(proc: subprocess.Popen, timeout: float = 420.0) -> None:
     """Install.exe / Install_UI.exe WixSharp GUI 마법사를 UIA로 자동 진행 (재부팅 억제)"""
     deadline = time.time() + timeout
     while time.time() < deadline:
         # Install.exe가 Install_UI.exe를 띄우고 먼저 종료할 수 있으므로 설치 UI 프로세스명만 감시
         # (Windows 기본 msiserver 서비스 msiexec.exe는 설치 완료 후에도 수분간 상주하므로 제외)
-        procs = [pname for _, pname in _list_running_processes()]
+        proc_map = dict(_list_running_processes())
+        procs = list(proc_map.values())
         installer_alive = (proc.poll() is None) or any(
             p in ("install_ui", "install", "setup") for p in procs
         )
@@ -396,19 +434,28 @@ def _drive_wix_install_wizard(proc: subprocess.Popen, timeout: float = 420.0) ->
             return
 
         for w in _enum_visible_top_windows():
-            title_l = w["title"].lower()
-            if not any(k in title_l for k in ("한컴", "한글", "hancom", "hwp", "설치")):
+            pname = proc_map.get(w["pid"], "")
+            if _is_excluded_window(w["title"], pname):
                 continue
-            if "takeeper" in title_l or "chrome" in title_l or "내pc보안점검" in title_l:
+            title_l = w["title"].lower()
+            is_installer_proc = (
+                w["pid"] == proc.pid
+                or pname in ("install_ui", "install", "setup", "msiexec")
+                or pname.startswith(("hoffice", "hwp", "hnc"))
+            )
+            if not is_installer_proc:
+                continue
+            if not any(k in title_l for k in ("한컴", "한글", "hancom", "hwp", "설치", "install")):
                 continue
 
-            body, buttons = _extract_window_texts_and_buttons(w["hwnd"])
+            body, all_buttons = _extract_window_texts_and_buttons(w["hwnd"])
+            buttons = _filter_out_titlebar_buttons(all_buttons, allow_close=False)
             if not buttons:
                 continue
 
             # 재부팅 안내 창이면 무조건 '아니오' / '나중에'
             if _is_reboot_dialog(w["title"], body):
-                hit = _match_button(buttons, ("아니오", "나중에", "취소", "No", "닫기"))
+                hit = _match_button(buttons, ("아니오", "나중에", "취소", "No"))
                 if hit:
                     print(f">>> [HWP 설치] 재부팅 안내 감지 -> '{hit[0]}' 클릭 (재부팅 안 함)")
                     _click_uia_button(hit[1])
@@ -426,9 +473,10 @@ def _drive_wix_install_wizard(proc: subprocess.Popen, timeout: float = 420.0) ->
                     except Exception:
                         pass
 
+            real_btns = [(nm, el) for nm, el in buttons if el.element_info.control_type == "Button"]
             hit = _match_button(
-                buttons,
-                ("동의함", "동의", "설치", "다음", "마침", "완료", "확인", "예", "닫기"),
+                real_btns,
+                ("동의함", "동의", "설치", "다음", "마침", "완료", "확인", "예"),
             )
             if hit:
                 print(f">>> [HWP 설치] 창({w['title']!r}) 버튼 클릭: {hit[0]!r}")
@@ -551,23 +599,26 @@ def uninstall_all_hwp(timeout: float = 300.0) -> None:
             proc = subprocess.Popen(ustr, shell=True)
             deadline = time.time() + 180.0
             while time.time() < deadline:
-                procs = [pname for _, pname in _list_running_processes()]
+                proc_map = dict(_list_running_processes())
+                procs = list(proc_map.values())
                 alive = (proc.poll() is None) or any(p in ("install_ui", "setup") for p in procs)
                 if not alive and not is_hwp_installed():
                     break
                 for w in _enum_visible_top_windows():
+                    pname = proc_map.get(w["pid"], "")
+                    if _is_excluded_window(w["title"], pname):
+                        continue
                     tl = w["title"].lower()
                     if not any(k in tl for k in ("한컴", "한글", "hancom", "hwp", "제거", "삭제")):
                         continue
-                    if "takeeper" in tl or "chrome" in tl or "내pc보안점검" in tl:
-                        continue
-                    body, buttons = _extract_window_texts_and_buttons(w["hwnd"])
+                    body, all_buttons = _extract_window_texts_and_buttons(w["hwnd"])
+                    buttons = _filter_out_titlebar_buttons(all_buttons, allow_close=False)
                     if not buttons:
                         continue
                     if _is_reboot_dialog(w["title"], body):
-                        hit = _match_button(buttons, ("아니오", "나중에", "취소", "No", "닫기"))
+                        hit = _match_button(buttons, ("아니오", "나중에", "취소", "No"))
                     else:
-                        hit = _match_button(buttons, ("제거", "삭제", "예", "확인", "다음", "완료", "마침", "닫기"))
+                        hit = _match_button(buttons, ("제거", "삭제", "예", "확인", "다음", "완료", "마침"))
                     if hit:
                         print(f">>> [HWP 제거] 창({w['title']!r}) 버튼 클릭: {hit[0]!r}")
                         _click_uia_button(hit[1])
