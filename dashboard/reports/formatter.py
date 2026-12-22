@@ -159,28 +159,66 @@ def _split_sentences(text: str) -> list[str]:
     return chunks
 
 
-def _split_error_and_structured_detail(body: str) -> tuple[str, str, Any]:
+def _split_line_structured_detail(line: str) -> tuple[str, str, Any]:
     """
-    Separates trailing parenthesized Python list/dict details such as
-    '(전체=[...])' or '(요약={...})' from the main error message.
+    Separates a trailing structured Python literal from a single error line:
+    1) Parenthesized form: '... (전체=[...])' or '... (요약={...})'
+    2) Colon-suffixed form: '...: {...}' or '...: [...]'
     """
+    # 1) Parenthesized trailing (label=[...]) or (label={...})
     m = re.search(
         r"\s*\(([^()=:\[\]{}]{1,24})\s*[:=]\s*(\[.*\]|\{.*\})\)\s*$",
-        body,
+        line,
         flags=re.DOTALL,
     )
-    if not m:
-        return body.strip(), "", None
+    if m:
+        label = m.group(1).strip()
+        try:
+            parsed = ast.literal_eval(m.group(2).strip())
+            if isinstance(parsed, (list, tuple, dict)) and len(parsed) > 0:
+                return line[: m.start()].strip(), label, parsed
+        except Exception:
+            pass
 
-    label = m.group(1).strip()
-    literal_src = m.group(2).strip()
-    try:
-        parsed = ast.literal_eval(literal_src)
-        if isinstance(parsed, (list, tuple, dict)) and len(parsed) > 0:
-            return body[: m.start()].strip(), label, parsed
-    except Exception:
-        pass
-    return body.strip(), "", None
+    # 2) Colon-suffixed trailing ': {...}' or ': [...]'
+    m2 = re.search(r":\s*(\{.*\}|\[.*\])\s*$", line, flags=re.DOTALL)
+    if m2:
+        try:
+            parsed = ast.literal_eval(m2.group(1).strip())
+            if isinstance(parsed, (list, tuple, dict)) and len(parsed) > 0:
+                return line[: m2.start()].strip(), "", parsed
+        except Exception:
+            pass
+
+    return line.strip(), "", None
+
+
+def _append_structured_detail_lines(lines: list[str], label: str, detail_obj: Any) -> None:
+    """Appends parsed list/dict detail as compact, readable indented sub-bullets."""
+    item_prefix = "      - " if label else "    - "
+    if isinstance(detail_obj, (list, tuple)):
+        items = [re.sub(r"\s+", " ", str(it)).strip() for it in detail_obj if str(it).strip()]
+        if not items:
+            return
+        if label:
+            lines.append(f"    · {label}:")
+        max_items = 10
+        for it in items[:max_items]:
+            lines.append(f"{item_prefix}{it}")
+        if len(items) > max_items:
+            lines.append(f"{item_prefix}... 외 {len(items) - max_items}건")
+    elif isinstance(detail_obj, dict):
+        entries = list(detail_obj.items())
+        if not entries:
+            return
+        if label:
+            lines.append(f"    · {label}:")
+        pairs = [f"{k}={v}" for k, v in entries[:12]]
+        # Group 3 key=value pairs per line for compact readability
+        for i in range(0, len(pairs), 3):
+            lines.append(f"{item_prefix}{', '.join(pairs[i : i + 3])}")
+        if len(entries) > 12:
+            lines.append(f"{item_prefix}... 외 {len(entries) - 12}개 항목")
 
 
 def _format_failure_detail_lines(raw_error: str) -> list[str]:
@@ -196,51 +234,54 @@ def _format_failure_detail_lines(raw_error: str) -> list[str]:
         if filtered_lines and (ln.startswith("assert ") or ln.startswith("+  where ")):
             break
         filtered_lines.append(ln)
-    merged = "\n".join(filtered_lines).strip()
+    if not filtered_lines:
+        filtered_lines = raw_lines[:1]
 
     exc_type = ""
-    body = merged
-    m_exc = re.match(r"^([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception)):\s*(.+)$", merged, flags=re.DOTALL)
+    first_line = filtered_lines[0]
+    m_exc = re.match(r"^([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception)):\s*(.+)$", first_line)
     if m_exc:
         exc_type = m_exc.group(1).strip()
-        body = m_exc.group(2).strip()
-
-    main_text, detail_label, detail_obj = _split_error_and_structured_detail(body)
+        filtered_lines[0] = m_exc.group(2).strip()
 
     header = f"점검 기준 불충족 확인됨 ({exc_type})" if exc_type else "점검 기준 불충족 확인됨"
     lines: list[str] = [header]
 
-    # Split concise reason sentences (also cleanly separate ': 실제=...' when main clause is long)
-    sentences = _split_sentences(main_text)
-    if not sentences and main_text:
-        sentences = [main_text]
+    # Limit runaway multi-item assertion dumps while preserving key items
+    max_error_lines = 8
+    target_lines = filtered_lines[:max_error_lines]
+    multi_reason = len(target_lines) > 1 and not any(
+        ln.startswith(("엑셀=", "UI=", "UI ", "기대=", "실제=")) for ln in target_lines[1:]
+    )
 
-    for idx, sent in enumerate(sentences):
-        formatted_sent = to_gaejosik(sent, default_end="")
-        if idx == 0:
-            lines.append(f"  · 사유: {formatted_sent}")
-        else:
-            lines.append(f"  · {formatted_sent}")
+    reason_num = 0
+    for idx, src_line in enumerate(target_lines):
+        main_text, detail_label, detail_obj = _split_line_structured_detail(src_line)
+        # Preserve indented comparison lines (e.g., 엑셀=..., UI=...) cleanly as sub-bullets
+        if idx > 0 and src_line.startswith(("엑셀=", "UI=", "UI ", "기대=", "실제=")):
+            lines.append(f"    - {main_text}")
+            if detail_obj is not None:
+                _append_structured_detail_lines(lines, detail_label, detail_obj)
+            continue
 
-    if isinstance(detail_obj, (list, tuple)):
-        items = [re.sub(r"\s+", " ", str(it)).strip() for it in detail_obj if str(it).strip()]
-        if items:
-            sec_title = f"상세 내역 ({detail_label})" if detail_label else "상세 내역"
-            lines.append(f"  · {sec_title}:")
-            max_items = 12
-            for it in items[:max_items]:
-                lines.append(f"    - {it}")
-            if len(items) > max_items:
-                lines.append(f"    - ... 외 {len(items) - max_items}건")
-    elif isinstance(detail_obj, dict):
-        sec_title = f"상세 정보 ({detail_label})" if detail_label else "상세 정보"
-        lines.append(f"  · {sec_title}:")
-        entries = list(detail_obj.items())
-        max_entries = 10
-        for k, v in entries[:max_entries]:
-            lines.append(f"    - {k}: {v}")
-        if len(entries) > max_entries:
-            lines.append(f"    - ... 외 {len(entries) - max_entries}개 항목")
+        sentences = _split_sentences(main_text) or ([main_text] if main_text else [])
+        for s_idx, sent in enumerate(sentences):
+            formatted_sent = to_gaejosik(sent, default_end="")
+            if s_idx == 0:
+                reason_num += 1
+                prefix = f"사유 {reason_num}" if multi_reason else ("사유" if reason_num == 1 else "")
+                if prefix:
+                    lines.append(f"  · {prefix}: {formatted_sent}")
+                else:
+                    lines.append(f"  · {formatted_sent}")
+            else:
+                lines.append(f"  · {formatted_sent}")
+
+        if detail_obj is not None:
+            _append_structured_detail_lines(lines, detail_label, detail_obj)
+
+    if len(filtered_lines) > max_error_lines:
+        lines.append(f"  · ... 외 {len(filtered_lines) - max_error_lines}건 추가 불일치")
 
     return lines
 

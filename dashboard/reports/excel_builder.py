@@ -20,14 +20,14 @@ from dashboard.reports.formatter import (
 )
 
 
-def _line_display_width(line: str) -> float:
+def _line_display_width(line: str, wide_weight: float = 1.95, narrow_weight: float = 1.0) -> float:
     """Estimates Excel display width of a single line accounting for East Asian wide characters."""
     w = 0.0
     for ch in line:
         if unicodedata.east_asian_width(ch) in ("W", "F"):
-            w += 2.1
+            w += wide_weight
         else:
-            w += 1.1
+            w += narrow_weight
     return w
 
 
@@ -44,19 +44,21 @@ def _display_width(text: object) -> float:
 
 
 def _estimate_wrapped_lines(text: object, col_width: float) -> int:
-    """Counts total visual lines in Excel after respecting explicit newlines and column wrap."""
+    """Counts total visual lines in Excel (맑은 고딕 9.5pt) after explicit newlines and column wrap."""
     if text is None:
         return 1
     s = str(text)
     if not s:
         return 1
-    usable = max(8.0, col_width - 3.5)
+    # Calibrated for 맑은 고딕 9.5pt inside Excel column width units
+    usable = max(8.0, col_width - 2.0)
     total = 0
     for line in s.splitlines() or [""]:
         if not line:
             total += 1
         else:
-            total += max(1, math.ceil(_line_display_width(line) / usable))
+            line_w = _line_display_width(line, wide_weight=1.68, narrow_weight=0.88)
+            total += max(1, math.ceil(line_w / usable))
     return max(1, total)
 
 
@@ -328,8 +330,8 @@ def build_excel_report(run: RunState) -> bytes:
 
     final_ws2_widths = _auto_fit_columns(
         ws2,
-        min_widths={1: 7, 2: 18, 3: 16, 4: 26, 5: 36, 6: 10, 7: 13, 8: 58, 9: 20},
-        max_widths={1: 9, 2: 26, 3: 22, 4: 34, 5: 48, 6: 12, 7: 15, 8: 74, 9: 28},
+        min_widths={1: 7, 2: 18, 3: 16, 4: 26, 5: 36, 6: 10, 7: 13, 8: 58, 9: 22},
+        max_widths={1: 9, 2: 26, 3: 22, 4: 34, 5: 48, 6: 12, 7: 15, 8: 76, 9: 28},
     )
 
     for seq_idx in range(1, len(target_cases) + 1):
@@ -343,9 +345,7 @@ def build_excel_report(run: RunState) -> bytes:
             _estimate_wrapped_lines(ws2.cell(r, 9).value, final_ws2_widths[9]),
             1,
         )
-        ws2.row_dimensions[r].height = max(28, min(360, round(max_lines * 16.5 + 12, 1)))
-        if detail_lines >= 5:
-            ws2.cell(r, 8).alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
+        ws2.row_dimensions[r].height = max(26, min(360, round(max_lines * 14.0 + 8, 1)))
 
     ws2.freeze_panes = "A4"
 
