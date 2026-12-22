@@ -13,7 +13,7 @@ from tests.security_checks.check_04_한글보안패치.conftest import (
     calc_expected_score_delta,
     click_check04_action_button,
     get_server_policy_score_map,
-    handle_psi_agent_install_confirm_modal,
+    handle_psi_self_update_modal,
     run_inspection_and_get_check04,
     set_self_update_option_and_sync,
 )
@@ -35,7 +35,7 @@ def test_010_자체업데이트옵션_ON_색상전환_및_한컴업데이터_열
     자체 업데이트 옵션(134217728) ON, 한컴 업데이터 열기·미진행 취약 유지 및 OFF 원복
 
     [31_0004] /openDebug > 배포서버 옵션 관리 > flagCode 134217728 클릭(파란색) -> 저장(노란색) + 정책 동기화
-    [31_0005] 자체 업데이트 ON 상태에서 4번 '조치' 클릭 -> 확인 모달 '예' -> 한컴 업데이터 정상 실행 확인
+    [31_0005] 자체 업데이트 ON 상태에서 4번 '조치' 클릭 -> 안내/확인 모달 처리 -> 한컴 업데이터 정상 실행 확인
     [31_0006] 한컴 업데이터에서 업데이트를 진행하지 않고 닫기 후 재점검 -> 취약 및 '조치' 버튼 유지 확인
     [31_0008] /openDebug flagCode 134217728 재클릭(빨간색) -> 저장(백색) 해제 원복 및 정책 동기화 확인
     """
@@ -57,12 +57,15 @@ def test_010_자체업데이트옵션_ON_색상전환_및_한컴업데이터_열
         res_vuln = run_inspection_and_get_check04(psi_client, use_reinspect=False)
         assert res_vuln["status"] == "취약", f"[31_0005 사전] 기대='취약', 실제={res_vuln['status']!r}"
 
-        # [31_0005] '조치' 클릭 -> 자체 업데이트 확인 모달('예') 클릭 -> 한컴 업데이터 창 실행 감지
+        # [31_0005] '조치' 클릭 -> 자체 업데이트 안내/확인 모달 처리 -> 한컴 업데이터 창 실행 감지
         close_hancom_updater()
         click_check04_action_button(psi_client)
-        modal_txt = handle_psi_agent_install_confirm_modal(psi_client, confirm=True, timeout=15.0)
-        assert "자체 업데이트" in modal_txt or "한컴오피스" in modal_txt, (
-            f"[31_0005] 자체 업데이트 확인 모달 문구가 기대와 다릅니다: {modal_txt!r}"
+        modal_txt = handle_psi_self_update_modal(psi_client, timeout=15.0)
+        assert any(k in modal_txt for k in ("한컴 업데이트", "자체 업데이트", "한컴오피스")), (
+            f"[31_0005] 자체 업데이트 안내/확인 모달 문구가 기대와 다릅니다: {modal_txt!r}"
+        )
+        assert "실패" not in modal_txt, (
+            f"[31_0005] 자체 업데이트 실행 실패 안내가 표시되었습니다: {modal_txt!r}"
         )
         updater_win = wait_for_hancom_updater(timeout=45.0)
         assert updater_win is not None, "[31_0005] 한컴 업데이터 창이 실행되지 않았습니다."
@@ -115,10 +118,10 @@ def test_020_한컴업데이터_실제업데이트_안전전환_점수복구_및
     item4_score = score_map[CHECK_NUM]
 
     try:
-        # [31_0007] '조치' 클릭 -> 자체 업데이트 확인 모달 '예' -> 한컴 업데이터 실제 업데이트 완료 (재부팅 안내 시 '아니오')
+        # [31_0007] '조치' 클릭 -> 자체 업데이트 안내/확인 모달 처리 -> 한컴 업데이터 실제 업데이트 완료 (재부팅 안내 시 '아니오')
         close_hancom_updater()
         click_check04_action_button(psi_client)
-        handle_psi_agent_install_confirm_modal(psi_client, confirm=True, timeout=15.0)
+        handle_psi_self_update_modal(psi_client, timeout=15.0)
         patch_res = run_hancom_updater_patch(timeout=600.0)
 
         before_v = parse_version_tuple(patch_res["before_version"])

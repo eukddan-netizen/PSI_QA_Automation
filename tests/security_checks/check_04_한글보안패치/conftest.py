@@ -500,6 +500,88 @@ def handle_psi_agent_install_confirm_modal(
     )
 
 
+def handle_psi_self_update_modal(
+    psi_client: Dict[str, Any],
+    timeout: float = 15.0,
+) -> str:
+    """
+    자체 업데이트(flagCode 134217728 = ON) '조치' 클릭 직후 PSI 내부 WebView에 표시되는
+    모달을 감지하여 처리하고 모달 본문 요약을 반환합니다.
+    - 신규 클라이언트: 한컴 업데이터 즉시 실행 후 '확인' 단일 버튼 안내 모달(action-result) 출력 -> '확인' 클릭
+    - 구버전 클라이언트: '예'/'아니오' 확인 모달 출력 -> '예'/'확인' 클릭
+    """
+    ensure_psi_client_alive(psi_client)
+    result_page: InspectionResultPage = psi_client["result_page"]
+
+    confirm_labels = ("예", "확인", "Yes", "OK")
+    cancel_labels = ("아니오", "취소", "No", "Cancel")
+    single_ok_labels = ("확인", "OK")
+    deadline = time.time() + timeout
+
+    while time.time() < deadline:
+        try:
+            win = result_page._get_app_window()
+            btns = [
+                ((b.element_info.name or "").strip(), b)
+                for b in win.descendants(control_type="Button")
+                if (b.element_info.name or "").strip()
+            ]
+            has_confirm = next(((nm, el) for nm, el in btns if nm in confirm_labels), None)
+            has_cancel = next(((nm, el) for nm, el in btns if nm in cancel_labels), None)
+
+            # 1) 구버전 호환: 예/아니오(또는 확인/취소) 버튼 쌍이 동시에 노출된 확인 모달
+            if has_confirm is not None and has_cancel is not None:
+                texts = [
+                    (t.element_info.name or "").strip()
+                    for t in win.descendants(control_type="Text")
+                    if (t.element_info.name or "").strip()
+                ]
+                modal_summary = " | ".join(texts[-8:])
+                print(
+                    f">>> [Check04 자체 업데이트 확인 모달(WebView)] 감지 -> '{has_confirm[0]}' 클릭 "
+                    f"(요약={modal_summary!r})"
+                )
+                try:
+                    has_confirm[1].invoke()
+                except Exception:
+                    result_page._click_element(has_confirm[1])
+                time.sleep(0.6)
+                return modal_summary
+
+            # 2) 신규 클라이언트: 한컴 업데이터 실행 안내 단일 '확인' 버튼 모달(MessageModal)
+            single_ok = next(((nm, el) for nm, el in btns if nm in single_ok_labels), None)
+            if single_ok is not None and has_cancel is None:
+                texts = [
+                    (t.element_info.name or "").strip()
+                    for t in win.descendants(control_type="Text")
+                    if (t.element_info.name or "").strip()
+                ]
+                modal_summary = " | ".join(texts[-8:])
+                btn_cls = (single_ok[1].element_info.class_name or "").lower()
+                if (
+                    "inspection-detail-confirm" in btn_cls
+                    or any(k in modal_summary for k in ("한컴", "업데이트", "업데이터"))
+                ):
+                    print(
+                        f">>> [Check04 자체 업데이트 안내 모달(WebView)] 감지 -> '{single_ok[0]}' 클릭 "
+                        f"(요약={modal_summary!r})"
+                    )
+                    try:
+                        single_ok[1].invoke()
+                    except Exception:
+                        result_page._click_element(single_ok[1])
+                    time.sleep(0.6)
+                    return modal_summary
+        except Exception:
+            pass
+
+        time.sleep(0.25)
+
+    raise TimeoutError(
+        f"자체 업데이트 안내/확인 모달(확인 또는 예/아니오) 대기 시간 초과({timeout}s)"
+    )
+
+
 def assert_detail_contains(detail_text: str, *expected_snippets: str) -> None:
     """진단결과 상세 문구에 기대 키워드가 모두 포함되어 있는지 대소문자 무시하고 검증합니다."""
     lower_text = (detail_text or "").lower()
