@@ -912,33 +912,120 @@ def _filter_out_titlebar_buttons(buttons: List[Tuple[str, Any]], allow_close: bo
     return result
 
 
-def _handle_reboot_ui(title: str, body: str, buttons: List[Tuple[str, Any]], log_prefix: str) -> bool:
+def _win32_visible_child_texts(hwnd: int) -> List[str]:
+    """Win32 EnumChildWindows로 가시 자식 컨트롤 텍스트를 직접 수집합니다 (UIA 지연/누락 폴백)."""
+    texts: List[str] = []
+
+    def _cb(ch, _):
+        try:
+            if not win32gui.IsWindowVisible(ch):
+                return
+            t = (win32gui.GetWindowText(ch) or "").strip()
+            if t:
+                texts.append(t)
+        except Exception:
+            pass
+
+    try:
+        win32gui.EnumChildWindows(hwnd, _cb, None)
+    except Exception:
+        pass
+    return texts
+
+
+def _win32_has_reboot_controls(hwnd: int) -> bool:
+    """Win32 자식 컨트롤 텍스트 기준으로 재부팅 안내/라디오가 표시되어 있는지 확인합니다."""
+    combined = "\n".join(_win32_visible_child_texts(hwnd)).lower()
+    return any(kw in combined for kw in _REBOOT_PROMPT_KEYWORDS)
+
+
+def _is_radio_selected(radio_el: Any) -> Optional[bool]:
+    """UIA RadioButton의 실제 선택 상태를 반환합니다 (조회 불가 시 None)."""
+    try:
+        return bool(radio_el.is_selected())
+    except Exception:
+        pass
+    try:
+        return bool(radio_el.iface_selection_item.CurrentIsSelected)
+    except Exception:
+        pass
+    try:
+        return int(radio_el.get_toggle_state()) == 1
+    except Exception:
+        pass
+    return None
+
+
+def _ensure_radio_selected(radio_el: Any) -> bool:
+    """라디오 버튼을 선택하고 실제 선택 상태 반영 여부를 확인합니다."""
+    for attempt in range(3):
+        if _is_radio_selected(radio_el) is True:
+            return True
+        if attempt == 0:
+            try:
+                radio_el.select()
+            except Exception:
+                _click_uia_button(radio_el)
+        else:
+            try:
+                radio_el.click_input()
+            except Exception:
+                _click_uia_button(radio_el)
+        time.sleep(0.35)
+        if _is_radio_selected(radio_el) is True:
+            return True
+    # 일부 커스텀 컨트롤에서 상태 API가 None만 반환하는 경우에만 False가 아님으로 간주하지 않고 호출부에서 yes_radio로 교차 검증
+    return _is_radio_selected(radio_el) is True
+
+
+def _handle_reboot_ui(
+    hwnd: int,
+    title: str,
+    body: str,
+    buttons: List[Tuple[str, Any]],
+    log_prefix: str,
+) -> bool:
     """
     재부팅 안내 UI를 안전하게 '재부팅 안 함'으로 처리합니다.
-    - Inno Setup 라디오 버튼('아니오, 나중에 컴퓨터를 다시 시작하겠습니다' + '완료')과
+    - Inno Setup 라디오 버튼('아니오, 나중에 컴퓨터를 다시 시작하겠습니다' + '종료/완료')과
       일반 예/아니오 대화상자('아니오' 버튼)를 모두 지원합니다.
+    - UIA 본문·라디오명·Win32 자식 컨트롤 텍스트를 교차 검사하여 전환 중 오클릭(재부팅)을 원천 차단합니다.
     """
-    if not _is_reboot_dialog(title, body):
+    radios = [(nm, el) for nm, el in buttons if el.element_info.control_type == "RadioButton"]
+    radio_text = "\n".join(nm for nm, _ in radios)
+    is_reboot = (
+        _is_reboot_dialog(title, f"{body}\n{radio_text}")
+        or _win32_has_reboot_controls(hwnd)
+    )
+    if not is_reboot:
         return False
 
     # 1) 라디오 버튼이 있는 Inno Setup 완료 화면 처리
-    radios = [(nm, el) for nm, el in buttons if el.element_info.control_type == "RadioButton"]
     if radios:
         no_radio = _match_button(radios, ("아니오", "나중에", "no", "later"))
+        yes_radio = _match_button(radios, ("예", "지금", "yes", "now"))
         if no_radio:
             print(f">>> [{log_prefix}] 재부팅 라디오 선택: {no_radio[0]!r} (재부팅 안 함)")
-            try:
-                no_radio[1].select()
-            except Exception:
-                _click_uia_button(no_radio[1])
-            time.sleep(0.5)
+            selected_no = _ensure_radio_selected(no_radio[1])
+            yes_still_selected = (
+                yes_radio is not None and _is_radio_selected(yes_radio[1]) is True
+            )
+            if yes_still_selected or (not selected_no and _is_radio_selected(no_radio[1]) is False):
+                print(
+                    f">>> [{log_prefix}] 경고: '재부팅 안 함' 라디오 선택 미확인 "
+                    f"(no={selected_no}, yes={yes_still_selected}) -> '종료' 클릭 보류 후 재시도"
+                )
+                time.sleep(0.5)
+                return True
+
+            time.sleep(0.4)
             finish_btns = _filter_out_titlebar_buttons(
                 [(nm, el) for nm, el in buttons if el.element_info.control_type == "Button"],
                 allow_close=False,
             )
             fin = _match_button(finish_btns, ("종료", "완료", "마침", "확인", "Finish", "OK"))
             if fin:
-                print(f">>> [{log_prefix}] 재부팅 안 함 선택 후 '{fin[0]}' 클릭")
+                print(f">>> [{log_prefix}] 재부팅 안 함 선택 검증 완료 -> '{fin[0]}' 클릭")
                 _click_uia_button(fin[1])
                 time.sleep(1.0)
             return True
@@ -954,7 +1041,12 @@ def _handle_reboot_ui(title: str, body: str, buttons: List[Tuple[str, Any]], log
         _click_uia_button(no_hit[1])
         time.sleep(1.0)
         return True
-    return False
+
+    # Win32에서는 재부팅 컨트롤이 감지되었으나 UIA 라디오/버튼이 아직 렌더링 중인 전환 과도기:
+    # 절대 일반 '종료(F)'로 떨어지지 않도록 True를 반환해 다음 폴링에서 재검사
+    print(f">>> [{log_prefix}] 재부팅 안내 감지(UIA 컨트롤 로딩 대기) -> 일반 종료 클릭 보류")
+    time.sleep(0.6)
+    return True
 
 
 def cancel_hwp_patch_wizard(wizard_info: Dict[str, Any], timeout: float = 60.0) -> None:
@@ -1055,6 +1147,7 @@ def complete_hwp_patch_wizard_without_reboot(
     deadline = time.time() + timeout
     gone_since: Optional[float] = None
     last_sig: Dict[int, str] = {}
+    empty_finish_seen_at: Dict[int, float] = {}
 
     print(f">>> [에이전트 패치] 패치 마법사 설치 완료 진행 시작 (사전 버전={before_ver!r}, pid={pid})")
     while time.time() < deadline:
@@ -1104,7 +1197,7 @@ def complete_hwp_patch_wizard_without_reboot(
                 continue
 
             # 1) 재부팅 안내(라디오 버튼 또는 예/아니오 팝업) 최우선 처리 -> 절대 재부팅 안 함
-            if _handle_reboot_ui(w["title"], body, all_buttons, log_prefix="에이전트 패치"):
+            if _handle_reboot_ui(w["hwnd"], w["title"], body, all_buttons, log_prefix="에이전트 패치"):
                 saw_reboot_prompt = True
                 break
 
@@ -1128,6 +1221,37 @@ def complete_hwp_patch_wizard_without_reboot(
                 ("다음", "설치", "업데이트", "패치", "시작", "종료", "마침", "완료", "확인", "예", "Next", "Install", "Finish", "OK"),
             )
             if hit:
+                # 완료/종료 버튼('종료(F)', '마침', '완료', 'Finish')은 Inno Setup 전환 과도기에
+                # 재부팅 라디오('예, 지금 다시 시작합니다')보다 먼저 노출될 수 있으므로
+                # 반드시 안정화 대기 후 UIA·Win32 재검사 통과 시에만 클릭합니다.
+                hit_norm = hit[0].strip().lower()
+                is_finish_btn = any(k in hit_norm for k in ("종료", "마침", "완료", "finish"))
+                if is_finish_btn:
+                    if not body.strip():
+                        first_seen = empty_finish_seen_at.setdefault(w["hwnd"], time.time())
+                        if time.time() - first_seen < 8.0:
+                            print(
+                                f">>> [에이전트 패치] 완료 화면 본문/라디오 로딩 대기 중 "
+                                f"(버튼={hit[0]!r}, 본문 비어 있음) -> 클릭 보류"
+                            )
+                            time.sleep(1.0)
+                            break
+
+                    time.sleep(1.5)
+                    body2, all_buttons2 = _extract_window_texts_and_buttons(w["hwnd"])
+                    if _handle_reboot_ui(w["hwnd"], w["title"], body2, all_buttons2, log_prefix="에이전트 패치"):
+                        saw_reboot_prompt = True
+                        break
+                    if _win32_has_reboot_controls(w["hwnd"]):
+                        print(">>> [에이전트 패치] Win32 재부팅 컨트롤 감지 -> 일반 '종료' 클릭 차단")
+                        break
+                    buttons2 = _filter_out_titlebar_buttons(all_buttons2, allow_close=False)
+                    real_btns2 = [(nm, el) for nm, el in buttons2 if el.element_info.control_type == "Button"]
+                    hit2 = _match_button(real_btns2, ("종료", "마침", "완료", "Finish"))
+                    if hit2 is None:
+                        break
+                    hit = hit2
+
                 print(f">>> [에이전트 패치] 창({w['title']!r}) 버튼 클릭: {hit[0]!r}")
                 _click_uia_button(hit[1])
                 time.sleep(1.2)
