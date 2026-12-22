@@ -349,6 +349,16 @@ class HistoryPage(MainPage):
                         txt = (nxt.element_info.name or "").strip()
                         if txt:
                             header_texts.append(txt)
+                    elif nxt_ct == "ListItem":
+                        txt = (nxt.element_info.name or "").strip()
+                        if txt:
+                            # 중첩 ul>li 구조(예: 'AcroRdrDC ENU • 26.003.22210.0')는
+                            # Chromium UIA가 하위 ListItem 텍스트를 '•'로 이어 붙이고
+                            # 다음 순회에서 하위 ListItem도 별도 노출하므로 상위 항목 텍스트만 분리한다.
+                            if j + 1 < len(desc) and desc[j + 1].element_info.control_type == "List" and "•" in txt:
+                                txt = txt.split("•", 1)[0].strip()
+                            if txt:
+                                header_texts.append(txt if txt.startswith("-") else f"- {txt}")
                     j += 1
 
                 # header_texts는 닫힘 시 4개([no, status, title, '▼']), 열림 시 5개([no, status, title, '▲', description...])

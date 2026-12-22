@@ -11,11 +11,11 @@ from pages.client.inspection_result_page import InspectionResultPage
 
 
 def _normalize_item_title(name: str) -> str:
-    """항목명 비교를 위해 [선택]/[권고] 접두어 제거 및 SW/소프트웨어, HW/하드웨어 표기를 정규화합니다."""
+    """항목명 비교를 위해 [선택]/[권고] 접두어 제거, SW/HW 표기 통일 및 공백을 정규화합니다."""
     text = re.sub(r"\[(선택|권고)\]", "", name or "")
     text = text.lower()
     text = text.replace("소프트웨어", "sw").replace("하드웨어", "hw")
-    text = re.sub(r"\s+", " ", text).strip()
+    text = re.sub(r"\s+", "", text)
     return text
 
 
