@@ -168,8 +168,34 @@ checks:
     title: "6. 로그인 암호 분기별 변경 여부 점검"
     ui_keyword: "로그인 암호 분기별 변경"
     tier: B
-    tier_reason: "시스템 날짜를 3개월 초과로 수동 변경하고 점검 시 뜨는 윈도우 로그인 암호 모달을 제어해야 함"
-    status: skeleton
+    tier_reason: "과거 PasswordLastSet 주입·복원, 만료 계정 암호 모달 제어 및 /openDebug 서버 옵션 3종(flagCode5:8388608, flagCode:256, flagCode3:67108864) 연동이 필요함"
+    status: implemented
+    subgroups:
+      - id: check06_90day
+        file: test_01_default_90day.py
+        marker: check06_90day
+        title: "1. 기본 90일 정책 및 경계값"
+        description: "0일·정확히 90일 안전, 90일 초과·120일 취약 및 6번 배점 감점 검증 (32_0001~32_0005)"
+      - id: check06_expired_modal
+        file: test_02_expired_modal.py
+        marker: check06_expired_modal
+        title: "2. 만료 계정 암호 모달 및 독립 판정"
+        description: "90일 초과 만료 팝업, 오입력 불일치 구분, 건너뛰기 시 5번 점검불가 vs 6번 취약 독립 판정 (32_0006~32_0008)"
+      - id: check06_180day
+        file: test_03_half_year_180day.py
+        marker: check06_180day
+        title: "3. 서버 옵션: 180일(반기) 정책"
+        description: "/openDebug flagCode5:8388608 ON/OFF, 동일 120일 안전 전환, 180일 경계·초과·조치·가점 검증 (32_0009~32_0014)"
+      - id: check06_action
+        file: test_04_remediation_and_regression.py
+        marker: check06_action
+        title: "4. 조치 2종 및 회귀 검증"
+        description: "제품 암호 변경 창(오입력·동일암호 차단·실변경·건너뛰기 안전유지·flagCode:256 재저장 회귀) 및 Windows 로그인 옵션(flagCode3:67108864) (32_0015~32_0020)"
+      - id: check06_cleanup
+        file: test_05_cleanup.py
+        marker: check06_cleanup
+        title: "5. 종료 및 환경 원복"
+        description: "시각·w32time, 기본 암호(47tfhn, 0일), /openDebug 3종 원복 및 6번 안전 확인 (32_0024)"
 
   - id: 7
     marker: check07
