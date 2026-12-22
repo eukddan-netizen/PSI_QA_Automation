@@ -244,9 +244,6 @@ def build_word_report(run: RunState) -> bytes:
                 elif c_idx == 2 and case.status == "passed":
                     _set_cell_bg(cell, "ECFDF5")
 
-                p = cell.paragraphs[0]
-                p.paragraph_format.space_after = Pt(0)
-                p.alignment = WD_ALIGN_PARAGRAPH.CENTER if c_idx in (0, 2) else WD_ALIGN_PARAGRAPH.LEFT
                 txt_color = RGBColor(0x0F, 0x17, 0x2A)
                 is_bold = False
                 if c_idx == 2:
@@ -257,7 +254,20 @@ def build_word_report(run: RunState) -> bytes:
                         txt_color = RGBColor(0xB9, 0x1C, 0x1C)
                     else:
                         txt_color = RGBColor(0x64, 0x74, 0x8B)
-                _set_run_font(p.add_run(val), 8.8, bold=is_bold, color=txt_color)
+
+                if c_idx == 3 and "\n" in val:
+                    val_lines = val.splitlines()
+                    for l_idx, line_txt in enumerate(val_lines):
+                        lp = cell.paragraphs[0] if l_idx == 0 else cell.add_paragraph()
+                        lp.paragraph_format.space_before = Pt(0 if l_idx == 0 else 1.5)
+                        lp.paragraph_format.space_after = Pt(0 if l_idx == len(val_lines) - 1 else 1.5)
+                        lp.alignment = WD_ALIGN_PARAGRAPH.LEFT
+                        _set_run_font(lp.add_run(line_txt), 8.8, bold=False, color=txt_color)
+                else:
+                    p = cell.paragraphs[0]
+                    p.paragraph_format.space_after = Pt(0)
+                    p.alignment = WD_ALIGN_PARAGRAPH.CENTER if c_idx in (0, 2) else WD_ALIGN_PARAGRAPH.LEFT
+                    _set_run_font(p.add_run(val), 8.8, bold=is_bold, color=txt_color)
 
     # ※ 참고/비고
     note_p = doc.add_paragraph()

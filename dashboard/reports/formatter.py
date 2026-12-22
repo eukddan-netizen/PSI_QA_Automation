@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import re
 from collections import defaultdict
 from dataclasses import dataclass
@@ -99,6 +100,12 @@ def to_gaejosik(text: str, default_end: str = "함") -> str:
         (r"확인했습니다$", "확인함"),
         (r"필요합니다$", "필요함"),
         (r"해야 합니다$", "요구됨"),
+        (r"건너뜁니다$", "건너뜀"),
+        (r"생략합니다$", "생략함"),
+        (r"불가합니다$", "불가함"),
+        (r"못했습니다$", "못함"),
+        (r"않습니다$", "않음"),
+        (r"되었습니다$", "됨"),
         (r"아닙니다$", "아님"),
         (r"합니다$", "함"),
         (r"됩니다$", "됨"),
@@ -109,27 +116,156 @@ def to_gaejosik(text: str, default_end: str = "함") -> str:
         if re.search(pattern, cleaned):
             return re.sub(pattern, repl, cleaned)
 
-    if cleaned.endswith(("함", "임", "됨", "음", "됨)", "함)", "임)")):
+    if cleaned.endswith(("함", "임", "됨", "음", "뜀", "됨)", "함)", "임)")):
+        return cleaned
+    if not default_end:
         return cleaned
     return f"{cleaned} ({default_end})" if len(cleaned) < 60 else cleaned
 
 
+def _extract_skipped_reason(raw: str) -> str:
+    """Extracts clean skip reason text from raw pytest longrepr tuple or plain text."""
+    text = (raw or "").strip()
+    if not text:
+        return "사전 실행 조건 미충족"
+
+    if text.startswith("(") and text.endswith(")"):
+        try:
+            parsed = ast.literal_eval(text)
+            if isinstance(parsed, tuple) and len(parsed) >= 3:
+                text = str(parsed[2]).strip()
+        except Exception:
+            m = re.search(r"Skipped:\s*(.+?)['\"]\s*\)$", text, flags=re.IGNORECASE | re.DOTALL)
+            if m:
+                text = m.group(1).strip()
+
+    text = re.sub(r"^Skipped:\s*", "", text, flags=re.IGNORECASE).strip()
+    return text or "사전 실행 조건 미충족"
+
+
+def _split_sentences(text: str) -> list[str]:
+    """Splits text into readable paragraph/sentence chunks while preserving numbers/versions."""
+    chunks: list[str] = []
+    for raw_line in (text or "").splitlines():
+        line = re.sub(r"\s+", " ", raw_line).strip()
+        if not line:
+            continue
+        # Split on sentence-ending periods (avoiding version/decimal numbers like 13.0.0.866 or 15.0s)
+        parts = re.split(r"(?<=[가-힣\)])\.\s+(?=[가-힣A-Za-z0-9\[(\"'·•-])", line)
+        for p in parts:
+            s = p.strip()
+            if s:
+                chunks.append(s)
+    return chunks
+
+
+def _split_error_and_structured_detail(body: str) -> tuple[str, str, Any]:
+    """
+    Separates trailing parenthesized Python list/dict details such as
+    '(전체=[...])' or '(요약={...})' from the main error message.
+    """
+    m = re.search(
+        r"\s*\(([^()=:\[\]{}]{1,24})\s*[:=]\s*(\[.*\]|\{.*\})\)\s*$",
+        body,
+        flags=re.DOTALL,
+    )
+    if not m:
+        return body.strip(), "", None
+
+    label = m.group(1).strip()
+    literal_src = m.group(2).strip()
+    try:
+        parsed = ast.literal_eval(literal_src)
+        if isinstance(parsed, (list, tuple, dict)) and len(parsed) > 0:
+            return body[: m.start()].strip(), label, parsed
+    except Exception:
+        pass
+    return body.strip(), "", None
+
+
+def _format_failure_detail_lines(raw_error: str) -> list[str]:
+    """Formats failure/error message into readable multi-line 개조식 bullets."""
+    raw = (raw_error or "").strip()
+    if not raw:
+        return ["점검 수행 중 예외 또는 기준 불일치 발생함"]
+
+    # Keep human-readable lines and drop trailing raw pytest 'assert ...' echo when preceded by message
+    raw_lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    filtered_lines: list[str] = []
+    for ln in raw_lines:
+        if filtered_lines and (ln.startswith("assert ") or ln.startswith("+  where ")):
+            break
+        filtered_lines.append(ln)
+    merged = "\n".join(filtered_lines).strip()
+
+    exc_type = ""
+    body = merged
+    m_exc = re.match(r"^([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception)):\s*(.+)$", merged, flags=re.DOTALL)
+    if m_exc:
+        exc_type = m_exc.group(1).strip()
+        body = m_exc.group(2).strip()
+
+    main_text, detail_label, detail_obj = _split_error_and_structured_detail(body)
+
+    header = f"점검 기준 불충족 확인됨 ({exc_type})" if exc_type else "점검 기준 불충족 확인됨"
+    lines: list[str] = [header]
+
+    # Split concise reason sentences (also cleanly separate ': 실제=...' when main clause is long)
+    sentences = _split_sentences(main_text)
+    if not sentences and main_text:
+        sentences = [main_text]
+
+    for idx, sent in enumerate(sentences):
+        formatted_sent = to_gaejosik(sent, default_end="")
+        if idx == 0:
+            lines.append(f"  · 사유: {formatted_sent}")
+        else:
+            lines.append(f"  · {formatted_sent}")
+
+    if isinstance(detail_obj, (list, tuple)):
+        items = [re.sub(r"\s+", " ", str(it)).strip() for it in detail_obj if str(it).strip()]
+        if items:
+            sec_title = f"상세 내역 ({detail_label})" if detail_label else "상세 내역"
+            lines.append(f"  · {sec_title}:")
+            max_items = 12
+            for it in items[:max_items]:
+                lines.append(f"    - {it}")
+            if len(items) > max_items:
+                lines.append(f"    - ... 외 {len(items) - max_items}건")
+    elif isinstance(detail_obj, dict):
+        sec_title = f"상세 정보 ({detail_label})" if detail_label else "상세 정보"
+        lines.append(f"  · {sec_title}:")
+        entries = list(detail_obj.items())
+        max_entries = 10
+        for k, v in entries[:max_entries]:
+            lines.append(f"    - {k}: {v}")
+        if len(entries) > max_entries:
+            lines.append(f"    - ... 외 {len(entries) - max_entries}개 항목")
+
+    return lines
+
+
 def format_case_detail_gaejosik(case: TestCaseState) -> str:
-    """Formats a single test case outcome into Korean government 개조식 bullet content."""
+    """Formats a single test case outcome into structured multi-line Korean 개조식 content."""
     if case.status == "passed":
         dur = f"{case.duration:.2f}초" if case.duration is not None else "-"
         base = _clean_docstring_subject(case.docstring) or case.title
-        return f"{base}에 대한 정상 동작 및 정합성 검증 완료함 (소요시간 {dur})"
+        return f"정상 동작 및 정합성 검증 완료함 (소요시간 {dur})\n  · 대상: {base}"
 
     if case.status in ("failed", "error"):
-        err = (case.error_message or "").splitlines()[0].strip() if case.error_message else ""
-        if err:
-            return f"점검 기준 불충족 확인됨 — {to_gaejosik(err, default_end='오류')}"
-        return "점검 수행 중 예외 또는 기준 불일치 발생함"
+        return "\n".join(_format_failure_detail_lines(case.error_message or ""))
 
     if case.status == "skipped":
-        reason = (case.error_message or "").splitlines()[0].strip() if case.error_message else "사전 실행 조건 미충족"
-        return f"점검 대상 제외됨 — {to_gaejosik(reason, default_end='제외')}"
+        reason = _extract_skipped_reason(case.error_message or "")
+        sentences = _split_sentences(reason) or [reason]
+        lines = ["점검 대상 제외됨"]
+        for idx, sent in enumerate(sentences):
+            formatted = to_gaejosik(sent, default_end="")
+            if idx == 0:
+                lines.append(f"  · 사유: {formatted}")
+            else:
+                lines.append(f"  · {formatted}")
+        return "\n".join(lines)
 
     if case.status == "running":
         return "현재 점검 수행 중임"
@@ -155,8 +291,8 @@ def _clean_docstring_subject(docstring: str) -> str:
         if not s or s.startswith("-") or s.startswith("="):
             continue
         s = re.sub(r"^\[[^\]]+\]\s*", "", s)
-        if len(s) > 65:
-            s = s[:62].rstrip() + "..."
+        if len(s) > 95:
+            s = s[:92].rstrip() + "..."
         return s
     return ""
 

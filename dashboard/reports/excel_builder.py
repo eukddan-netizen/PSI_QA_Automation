@@ -20,24 +20,51 @@ from dashboard.reports.formatter import (
 )
 
 
+def _line_display_width(line: str) -> float:
+    """Estimates Excel display width of a single line accounting for East Asian wide characters."""
+    w = 0.0
+    for ch in line:
+        if unicodedata.east_asian_width(ch) in ("W", "F"):
+            w += 2.1
+        else:
+            w += 1.1
+    return w
+
+
 def _display_width(text: object) -> float:
     """Estimates Excel display width accounting for East Asian wide characters."""
     if text is None:
         return 0.0
     max_line = 0.0
     for line in str(text).splitlines() or [""]:
-        w = 0.0
-        for ch in line:
-            if unicodedata.east_asian_width(ch) in ("W", "F"):
-                w += 2.15
-            else:
-                w += 1.15
+        w = _line_display_width(line)
         if w > max_line:
             max_line = w
     return max_line
 
 
-def _auto_fit_columns(ws, min_widths: dict[int, float], max_widths: dict[int, float] | None = None) -> None:
+def _estimate_wrapped_lines(text: object, col_width: float) -> int:
+    """Counts total visual lines in Excel after respecting explicit newlines and column wrap."""
+    if text is None:
+        return 1
+    s = str(text)
+    if not s:
+        return 1
+    usable = max(8.0, col_width - 3.5)
+    total = 0
+    for line in s.splitlines() or [""]:
+        if not line:
+            total += 1
+        else:
+            total += max(1, math.ceil(_line_display_width(line) / usable))
+    return max(1, total)
+
+
+def _auto_fit_columns(
+    ws,
+    min_widths: dict[int, float],
+    max_widths: dict[int, float] | None = None,
+) -> dict[int, float]:
     max_widths = max_widths or {}
     col_widths: dict[int, float] = dict(min_widths)
     for row in ws.iter_rows():
@@ -52,9 +79,13 @@ def _auto_fit_columns(ws, min_widths: dict[int, float], max_widths: dict[int, fl
             if w > col_widths.get(col_idx, 0.0):
                 col_widths[col_idx] = w
 
+    final_widths: dict[int, float] = {}
     for col_idx, width in col_widths.items():
         cap = max_widths.get(col_idx, 60.0)
-        ws.column_dimensions[get_column_letter(col_idx)].width = round(min(width, cap), 1)
+        final_w = round(min(width, cap), 1)
+        ws.column_dimensions[get_column_letter(col_idx)].width = final_w
+        final_widths[col_idx] = final_w
+    return final_widths
 
 
 def build_excel_report(run: RunState) -> bytes:
@@ -295,18 +326,28 @@ def build_excel_report(run: RunState) -> bytes:
             elif case.status in ("failed", "error"):
                 cell.fill = fail_fill
 
-        line_count = max(
-            math.ceil(len(case.title) / 28),
-            math.ceil(len(detail_text) / 38),
+    final_ws2_widths = _auto_fit_columns(
+        ws2,
+        min_widths={1: 7, 2: 18, 3: 16, 4: 26, 5: 36, 6: 10, 7: 13, 8: 58, 9: 20},
+        max_widths={1: 9, 2: 26, 3: 22, 4: 34, 5: 48, 6: 12, 7: 15, 8: 74, 9: 28},
+    )
+
+    for seq_idx in range(1, len(target_cases) + 1):
+        r = seq_idx + 3
+        detail_lines = _estimate_wrapped_lines(ws2.cell(r, 8).value, final_ws2_widths[8])
+        max_lines = max(
+            _estimate_wrapped_lines(ws2.cell(r, 2).value, final_ws2_widths[2]),
+            _estimate_wrapped_lines(ws2.cell(r, 4).value, final_ws2_widths[4]),
+            _estimate_wrapped_lines(ws2.cell(r, 5).value, final_ws2_widths[5]),
+            detail_lines,
+            _estimate_wrapped_lines(ws2.cell(r, 9).value, final_ws2_widths[9]),
             1,
         )
-        ws2.row_dimensions[r].height = max(24, min(120, line_count * 16 + 8))
+        ws2.row_dimensions[r].height = max(28, min(360, round(max_lines * 16.5 + 12, 1)))
+        if detail_lines >= 5:
+            ws2.cell(r, 8).alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
 
-    _auto_fit_columns(
-        ws2,
-        min_widths={1: 7, 2: 18, 3: 18, 4: 26, 5: 36, 6: 10, 7: 13, 8: 48, 9: 22},
-        max_widths={1: 9, 2: 24, 3: 24, 4: 34, 5: 46, 6: 12, 7: 15, 8: 60, 9: 30},
-    )
+    ws2.freeze_panes = "A4"
 
     for ws in (ws1, ws2):
         ws.page_setup.orientation = ws.ORIENTATION_LANDSCAPE

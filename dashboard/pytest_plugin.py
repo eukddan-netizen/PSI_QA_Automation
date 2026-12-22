@@ -341,6 +341,11 @@ def _extract_short_error(report: pytest.TestReport) -> str:
     longrepr = getattr(report, "longrepr", None)
     if longrepr is None:
         return ""
+    if isinstance(longrepr, tuple) and len(longrepr) >= 3:
+        msg = str(longrepr[2]).strip()
+        if msg.lower().startswith("skipped:"):
+            msg = msg[8:].strip()
+        return msg
     try:
         # pytest ReprExceptionInfo has reprcrash
         crash = getattr(longrepr, "reprcrash", None)
