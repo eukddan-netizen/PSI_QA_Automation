@@ -12,6 +12,10 @@ import pytest
 from pages.client.inspection_page import InspectionPage
 from pages.client.inspection_result_page import InspectionResultPage
 from pages.client.main_page import MainPage
+from pages.client.modals.windows_password_modal import (
+    click_windows_password_skip,
+    is_windows_password_modal_open,
+)
 from pages.client.settings_page import SettingsPage
 
 
@@ -80,9 +84,13 @@ def test_020_자동이동_해제시_완료팝업_및_이동(settings_session, st
             f"'점검결과' 탭 이동 후 결과 데이터가 정상 렌더링되지 않았습니다: {stats}"
         )
     finally:
-        # 팝업이 남아 있으면 먼저 닫고 설정을 반드시 기본값(체크)으로 원복
+        # 미처리 모달(암호 입력 / 완료 팝업)이 남아 있으면 먼저 정리 후 설정을 반드시 기본값(체크)으로 원복
         try:
-            settings_page.dismiss_result_move_popup_if_present(timeout=1.5)
+            if is_windows_password_modal_open(ctrl.hwnd):
+                click_windows_password_skip(ctrl.hwnd)
+                settings_page.dismiss_result_move_popup_if_present(timeout=5.0)
+            else:
+                settings_page.dismiss_result_move_popup_if_present(timeout=1.5)
             restored = settings_page.set_auto_navigate_checked(True, timeout=8.0)
             print(f">>> [Teardown] '점검 후 결과 화면으로 자동 이동' 원복 상태: {restored}")
         except Exception as exc:

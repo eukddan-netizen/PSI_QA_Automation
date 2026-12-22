@@ -195,11 +195,24 @@ def submit_windows_password(hwnd: int, password: str) -> bool:
 def handle_windows_password_modal_if_present(
     hwnd: int,
     password: Optional[str] = None,
+    fallback_to_skip: bool = True,
 ) -> bool:
     """
     '윈도우 로그인 암호를 입력해 주세요' 모달이 화면에 노출되어 있으면
     암호를 입력하고 '확인' 버튼을 클릭한 뒤 True를 반환합니다.
+    이전 제출에서 인증 오류(불일치/만료 등)가 이미 표시된 상태라면
+    fallback_to_skip=True일 때 '건너뛰기'로 폴백하여 점검 진행을 이어갑니다.
     모달이 없으면 즉시 False를 반환합니다.
     """
+    _, is_open, _, _, skip_btn, error_text = _inspect_modal_elements(hwnd)
+    if not is_open:
+        return False
+
+    if error_text and fallback_to_skip and skip_btn is not None:
+        print(
+            f">>> [WindowsPasswordModal] 암호 인증 오류({error_text!r}) 감지 -> '건너뛰기'로 폴백 처리"
+        )
+        return click_windows_password_skip(hwnd)
+
     pwd = DEFAULT_WINDOWS_PASSWORD if password is None else password
     return submit_windows_password(hwnd, pwd)

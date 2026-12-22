@@ -137,12 +137,17 @@ class SettingsPage(MainPage):
         """
         자동 이동 해제 상태에서 점검 완료 시 노출되는
         '점검이 완료되었습니다. 결과 화면으로 이동합니다.' 팝업과 '결과 화면으로 이동' 버튼 대기.
+        점검 중 '윈도우 로그인 암호를 입력해 주세요' 모달이 노출되면 자동으로 처리하여 점검을 이어갑니다.
         """
         start = time.time()
         tabs_seen: List[str] = []
         while time.time() - start < timeout:
             active: Optional[str] = None
             try:
+                if self.handle_windows_password_modal_if_present():
+                    time.sleep(0.25)
+                    continue
+
                 _, win = self._connect_window()
                 texts = [
                     (d.element_info.name or "").strip()
