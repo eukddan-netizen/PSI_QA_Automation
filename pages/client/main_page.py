@@ -13,8 +13,8 @@ from typing import Any, Dict, List, Optional, Tuple
 import ctypes
 import win32gui
 import win32con
-from PIL import ImageGrab
 from pywinauto import Application
+from core.desktop_utils import analyze_shield_visual_state, ensure_window_rendered
 
 
 class MainPage:
@@ -268,6 +268,7 @@ class MainPage:
                 last_info = self.get_inspection_info()
                 if last_info.get("status") != "알수없음" and last_info.get("safety_score") is not None:
                     time.sleep(0.4)
+                    ensure_window_rendered(self.hwnd, label="MainPage")
                     return last_info
             except Exception:
                 pass
@@ -314,6 +315,8 @@ class MainPage:
     def get_shield_visual_state(self) -> Dict[str, Any]:
         """
         '점검 정보' 카드 상단 방패 아이콘 영역을 화면 캡처하여 색상 기반으로 상태('대기'/'양호'/'위험')를 판별합니다.
+        웹뷰 흰 화면이나 다른 창 가림이 감지되면 단계별 강제 리페인트 후 재측정하며,
+        최종 실패 시 reports/debug_captures/에 진단 스크린샷을 저장합니다.
         """
         self.bring_to_front()
         main_rect, start_btn, card_texts = self._get_inspection_card_geometry()
@@ -325,23 +328,7 @@ class MainPage:
         bot_y = max(top_y + 40, text_top - 10)
         bbox = (cx - 85, top_y, cx + 85, bot_y)
 
-        crop = ImageGrab.grab(bbox=bbox).convert("RGB")
-        pixels = crop.get_flattened_data()
-
-        red = sum(1 for r, g, b in pixels if r > 150 and g < 90 and b < 90)
-        blue = sum(1 for r, g, b in pixels if b > 170 and r < 100)
-        gray = sum(1 for r, g, b in pixels if abs(r - g) < 20 and abs(g - b) < 20 and 80 < r < 230)
-
-        if red > 800 and red > blue * 2:
-            state = "위험"
-        elif blue > 800 and blue > red * 2:
-            state = "양호"
-        elif gray > 800 and red < 150 and blue < 150:
-            state = "대기"
-        else:
-            state = "알수없음"
-
-        return {"state": state, "red": red, "blue": blue, "gray": gray, "bbox": bbox}
+        return analyze_shield_visual_state(self.hwnd, bbox, context_label="main_shield")
 
     def get_user_info(self) -> Dict[str, str]:
         """

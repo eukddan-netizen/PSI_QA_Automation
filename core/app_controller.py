@@ -28,7 +28,7 @@ except Exception:
     except Exception:
         pass
 
-from core.desktop_utils import bring_window_to_front, switch_to_user_desktop
+from core.desktop_utils import bring_window_to_front, switch_to_user_desktop, wait_for_webview_d3d_window
 switch_to_user_desktop()
 
 import win32con
@@ -121,6 +121,18 @@ class AppController:
         if not self.hwnd:
             raise TimeoutError(f"보안점검 창('{self.WINDOW_TITLE}')이 화면에 뜨지 않았습니다.")
 
+        # 3-1. WebView2 화면 출력 창('Intermediate D3D Window')이 완전히 부착될 때까지 먼저 대기
+        # (부착 전에 TOPMOST/NOTOPMOST 전경 전환을 걸면 D3D 창이 누락되어 영구 흰 화면이 발생함)
+        if not wait_for_webview_d3d_window(self.hwnd, timeout=8.0):
+            print(">>> [AppController] WebView2 화면 출력 창 미부착(흰 화면) 감지 -> 보안점검 창 1회 재실행...")
+            self.kill_existing()
+            time.sleep(0.5)
+            self._double_click_tray_icon()
+            self.hwnd = self._wait_for_window(timeout=timeout)
+            if not self.hwnd:
+                raise TimeoutError(f"보안점검 창('{self.WINDOW_TITLE}') 재실행 후 창이 뜨지 않았습니다.")
+            wait_for_webview_d3d_window(self.hwnd, timeout=8.0)
+
         # 4~5. 전면 활성화 및 pywinauto 바인딩
         # (클라이언트 기동 직후 임시/이전 핸들이 재생성되며 Invalid handle이 발생할 수 있어 최대 2회 재바인딩)
         last_err: Optional[Exception] = None
@@ -130,6 +142,8 @@ class AppController:
                 if not self.hwnd:
                     self._double_click_tray_icon()
                     self.hwnd = self._wait_for_window(timeout=timeout)
+                if self.hwnd:
+                    wait_for_webview_d3d_window(self.hwnd, timeout=8.0)
             if not self.hwnd:
                 raise TimeoutError(f"보안점검 창('{self.WINDOW_TITLE}')이 화면에 뜨지 않았습니다.")
 

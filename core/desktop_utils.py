@@ -9,7 +9,8 @@ import json
 import os
 import subprocess
 import time
-from typing import Optional, Set
+from datetime import datetime
+from typing import Any, Dict, Optional, Set, Tuple
 import win32api
 import win32con
 import win32gui
@@ -17,6 +18,348 @@ import win32process
 import win32service
 
 user32 = ctypes.windll.user32
+
+_DEBUG_CAPTURE_DIR = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "reports",
+    "debug_captures",
+)
+
+
+def _iter_child_hwnds(hwnd: int):
+    """지정된 창의 모든 자식 윈도우 핸들 목록을 반환합니다."""
+    children = []
+    try:
+        win32gui.EnumChildWindows(hwnd, lambda ch, _: children.append(ch), None)
+    except Exception:
+        pass
+    return children
+
+
+def is_window_topmost_at_point(hwnd: int, x: int, y: int) -> Tuple[bool, int, str]:
+    """
+    화면 좌표 (x, y)의 최상단 창이 지정된 hwnd(또는 그 자식 창)인지 확인합니다.
+    반환값: (소유 여부, 실제 최상단 루트 HWND, 해당 창 제목)
+    """
+    if not hwnd or not win32gui.IsWindow(hwnd):
+        return False, 0, ""
+    try:
+        pt_hwnd = win32gui.WindowFromPoint((int(x), int(y)))
+        if not pt_hwnd:
+            return False, 0, ""
+        # GA_ROOT = 2
+        root_hwnd = user32.GetAncestor(pt_hwnd, 2) or pt_hwnd
+        if pt_hwnd == hwnd or root_hwnd == hwnd or win32gui.IsChild(hwnd, pt_hwnd):
+            return True, root_hwnd, win32gui.GetWindowText(root_hwnd) or ""
+        return False, root_hwnd, win32gui.GetWindowText(root_hwnd) or ""
+    except Exception:
+        return False, 0, ""
+
+
+def force_window_repaint(hwnd: int, method: str = "redraw") -> None:
+    """
+    Chromium 임베디드 웹뷰(Chrome_WidgetWin_1 등)가 흰 화면으로 고착된 경우
+    단계적으로 리페인트/컴포지터 재그리기를 유도합니다.
+    - method='redraw': 메인 및 자식 창 RedrawWindow / UpdateWindow
+    - method='nudge': 창 폭 1px 미세 조정 후 원복하여 WM_SIZE / surface 재커밋 유도
+    - method='minimize_restore': 최소화 -> 복원 + 전면 활성화로 WasHidden -> WasShown 전환 유도
+    """
+    if not hwnd or not win32gui.IsWindow(hwnd):
+        return
+
+    def _do_redraw() -> None:
+        rdw_flags = (
+            win32con.RDW_INVALIDATE
+            | win32con.RDW_ERASE
+            | win32con.RDW_ALLCHILDREN
+            | win32con.RDW_UPDATENOW
+            | win32con.RDW_FRAME
+        )
+        targets = [hwnd] + _iter_child_hwnds(hwnd)
+        for h in targets:
+            try:
+                if win32gui.IsWindow(h):
+                    win32gui.InvalidateRect(h, None, True)
+                    win32gui.RedrawWindow(h, None, None, rdw_flags)
+                    win32gui.UpdateWindow(h)
+            except Exception:
+                continue
+
+    if method == "redraw":
+        _do_redraw()
+        return
+
+    if method == "nudge":
+        try:
+            left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+            width = right - left
+            height = bottom - top
+            if width > 100 and height > 100:
+                flags = win32con.SWP_NOMOVE | win32con.SWP_NOZORDER | win32con.SWP_NOACTIVATE
+                win32gui.SetWindowPos(hwnd, 0, 0, 0, width + 1, height, flags)
+                time.sleep(0.08)
+                win32gui.SetWindowPos(hwnd, 0, 0, 0, width, height, flags)
+                time.sleep(0.12)
+        except Exception:
+            pass
+        _do_redraw()
+        return
+
+    if method == "minimize_restore":
+        try:
+            win32gui.ShowWindow(hwnd, win32con.SW_MINIMIZE)
+            time.sleep(0.25)
+            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+            time.sleep(0.2)
+            bring_window_to_front(hwnd)
+            time.sleep(0.25)
+        except Exception:
+            pass
+        _do_redraw()
+
+
+def has_webview_d3d_window(hwnd: int) -> bool:
+    """
+    지정된 창(예: taKeeper.exe) 내부에 Edge WebView2의 화면 출력 창
+    ('Intermediate D3D Window')이 정상적으로 생성·부착되어 있는지 확인합니다.
+    """
+    if not hwnd or not win32gui.IsWindow(hwnd):
+        return False
+    for ch in _iter_child_hwnds(hwnd):
+        try:
+            if win32gui.GetClassName(ch) == "Intermediate D3D Window":
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def wait_for_webview_d3d_window(hwnd: int, timeout: float = 8.0) -> bool:
+    """
+    WebView2의 화면 출력 창('Intermediate D3D Window')이 생성될 때까지 대기합니다.
+    초기화 완료 전에 강제 Z-Order 전환(TOPMOST/NOTOPMOST)을 걸어 D3D 창 바인딩이
+    누락되는 현상(영구 흰 화면)을 방지하기 위해 창 활성화 전에 호출합니다.
+    """
+    deadline = time.time() + max(0.5, timeout)
+    while time.time() < deadline:
+        if not hwnd or not win32gui.IsWindow(hwnd):
+            return False
+        if has_webview_d3d_window(hwnd):
+            return True
+        time.sleep(0.08)
+    return has_webview_d3d_window(hwnd)
+
+
+def is_window_blank_white(hwnd: int, white_threshold: int = 245, ratio_threshold: float = 0.97) -> Tuple[bool, float]:
+    """
+    지정된 창 내부 영역(테두리 제외)을 샘플링 캡처하여
+    Chromium 웹뷰가 완전 흰색 화면(White Screen)으로 멈춰 있는지 판별합니다.
+    반환값: (흰 화면 여부, 흰색 픽셀 비율 0.0~1.0)
+    """
+    if not hwnd or not win32gui.IsWindow(hwnd) or not win32gui.IsWindowVisible(hwnd):
+        return False, 0.0
+
+    try:
+        from PIL import ImageGrab
+
+        left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+        w = right - left
+        h = bottom - top
+        if w < 120 or h < 120:
+            return False, 0.0
+
+        # 창 중앙이 다른 창(대시보드 등)에 가려져 있으면 흰 화면 오판 방지를 위해 False 반환
+        cx = (left + right) // 2
+        cy = (top + bottom) // 2
+        is_top, _, _ = is_window_topmost_at_point(hwnd, cx, cy)
+        if not is_top:
+            return False, 0.0
+
+        # 창 테두리·그림자를 제외한 내부 85% 영역 샘플링
+        pad_x = max(20, int(w * 0.08))
+        pad_y = max(45, int(h * 0.10))
+        bbox = (left + pad_x, top + pad_y, right - pad_x, bottom - pad_y)
+        if bbox[2] <= bbox[0] + 20 or bbox[3] <= bbox[1] + 20:
+            return False, 0.0
+
+        img = ImageGrab.grab(bbox=bbox).convert("RGB")
+        # 빠른 판별을 위해 저해상도로 축소 샘플링
+        thumb = img.resize((80, 60))
+        pixels = list(thumb.get_flattened_data())
+        if not pixels:
+            return False, 0.0
+
+        white_cnt = sum(
+            1 for r, g, b in pixels
+            if r >= white_threshold and g >= white_threshold and b >= white_threshold
+        )
+        ratio = white_cnt / len(pixels)
+        return ratio >= ratio_threshold, ratio
+    except Exception:
+        return False, 0.0
+
+
+def ensure_window_rendered(hwnd: int, label: str = "보안점검") -> bool:
+    """
+    DOM 로딩 완료 후에도 창이 흰색 화면으로 멈춰 있는 경우(Chromium 웹뷰 페인트 누락)
+    단계별 리페인트(redraw -> nudge -> minimize_restore)를 수행해 화면을 복구합니다.
+    이미 정상 렌더링되어 있으면 즉시 True를 반환합니다.
+    """
+    if not hwnd or not win32gui.IsWindow(hwnd):
+        return False
+
+    if not has_webview_d3d_window(hwnd):
+        print(f">>> [{label}] WebView2 출력 창('Intermediate D3D Window') 누락 감지 (리페인트 불가 상태)")
+        return False
+
+    bring_window_to_front(hwnd)
+    time.sleep(0.15)
+    is_blank, ratio = is_window_blank_white(hwnd)
+    if not is_blank:
+        return True
+
+    print(
+        f">>> [{label}] 웹뷰 흰 화면 감지(흰색 비율={ratio:.1%}) -> 단계별 강제 리페인트 복구 시도..."
+    )
+    for method, wait_sec in (("redraw", 0.35), ("nudge", 0.45), ("minimize_restore", 0.65)):
+        force_window_repaint(hwnd, method=method)
+        time.sleep(wait_sec)
+        bring_window_to_front(hwnd)
+        time.sleep(0.1)
+        is_blank, ratio = is_window_blank_white(hwnd)
+        if not is_blank:
+            print(f">>> [{label}] 웹뷰 흰 화면 복구 성공! (방식={method}, 흰색 비율={ratio:.1%})")
+            return True
+        print(f">>> [{label}] 리페인트({method}) 후에도 흰 화면 유지 (흰색 비율={ratio:.1%})")
+
+    return False
+
+
+def _save_debug_shield_captures(
+    hwnd: int,
+    bbox: Tuple[int, int, int, int],
+    crop_img,
+    context_label: str,
+) -> Dict[str, str]:
+    """방패 색상 판별 실패 시 원인 분석용 크롭/전체 창 스크린샷을 저장합니다."""
+    saved: Dict[str, str] = {}
+    try:
+        from PIL import ImageGrab
+
+        os.makedirs(_DEBUG_CAPTURE_DIR, exist_ok=True)
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        safe_label = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in context_label)
+
+        crop_path = os.path.join(_DEBUG_CAPTURE_DIR, f"{safe_label}_{ts}_crop.png")
+        crop_img.save(crop_path)
+        saved["crop"] = crop_path
+
+        if hwnd and win32gui.IsWindow(hwnd):
+            wr = win32gui.GetWindowRect(hwnd)
+            if wr[2] > wr[0] and wr[3] > wr[1]:
+                win_path = os.path.join(_DEBUG_CAPTURE_DIR, f"{safe_label}_{ts}_window.png")
+                ImageGrab.grab(bbox=wr).convert("RGB").save(win_path)
+                saved["window"] = win_path
+    except Exception as e:
+        print(f">>> [디버그 캡처] 이미지 저장 중 예외: {e}")
+    return saved
+
+
+def analyze_shield_visual_state(
+    hwnd: int,
+    bbox: Tuple[int, int, int, int],
+    context_label: str = "shield",
+) -> Dict[str, Any]:
+    """
+    지정된 방패 영역(bbox)을 화면 캡처하여 색상 기반 상태('위험'/'양호'/'대기'/'알수없음')를 판별합니다.
+    - 다른 창에 가려졌거나 웹뷰 흰 화면(red=blue=gray=0)이 감지되면
+      단계별 전면 활성화 및 강제 리페인트(redraw -> nudge -> minimize_restore) 후 재측정합니다.
+    - 최종 실패 시 원인 분석용 스크린샷을 reports/debug_captures/에 저장합니다.
+    """
+    from PIL import ImageGrab
+
+    cx = (bbox[0] + bbox[2]) // 2
+    cy = (bbox[1] + bbox[3]) // 2
+    recovery_steps = (
+        ("initial", 0.30),
+        ("redraw", 0.40),
+        ("nudge", 0.50),
+        ("minimize_restore", 0.70),
+    )
+
+    last_result: Dict[str, Any] = {
+        "state": "알수없음",
+        "red": 0,
+        "blue": 0,
+        "gray": 0,
+        "bbox": bbox,
+    }
+    last_crop = None
+    last_topmost_info = ""
+
+    for step_idx, (method, wait_sec) in enumerate(recovery_steps):
+        if method == "initial":
+            bring_window_to_front(hwnd)
+        else:
+            print(
+                f">>> [방패 색상 복구] '{context_label}' 1차 판별 실패"
+                f"(red={last_result['red']}, blue={last_result['blue']}, gray={last_result['gray']}, "
+                f"최상단={last_topmost_info}) -> 리페인트({method}) 후 재측정 ({step_idx}/{len(recovery_steps) - 1})"
+            )
+            bring_window_to_front(hwnd)
+            force_window_repaint(hwnd, method=method)
+
+        time.sleep(wait_sec)
+
+        is_top, top_hwnd, top_title = is_window_topmost_at_point(hwnd, cx, cy)
+        last_topmost_info = f"own={is_top}(hwnd={top_hwnd}, title={top_title!r})"
+        if not is_top:
+            print(f">>> [방패 색상] 좌표({cx}, {cy})가 다른 창에 가려짐 감지: {last_topmost_info} -> 전면 재활성화")
+            bring_window_to_front(hwnd)
+            time.sleep(0.35)
+            is_top, top_hwnd, top_title = is_window_topmost_at_point(hwnd, cx, cy)
+            last_topmost_info = f"own={is_top}(hwnd={top_hwnd}, title={top_title!r})"
+
+        crop = ImageGrab.grab(bbox=bbox).convert("RGB")
+        pixels = list(crop.get_flattened_data())
+
+        red = sum(1 for r, g, b in pixels if r > 150 and g < 90 and b < 90)
+        blue = sum(1 for r, g, b in pixels if b > 170 and r < 100)
+        gray = sum(1 for r, g, b in pixels if abs(r - g) < 20 and abs(g - b) < 20 and 80 < r < 230)
+
+        if red > 800 and red > blue * 2:
+            state = "위험"
+        elif blue > 800 and blue > red * 2:
+            state = "양호"
+        elif gray > 800 and red < 150 and blue < 150:
+            state = "대기"
+        else:
+            state = "알수없음"
+
+        last_crop = crop
+        last_result = {
+            "state": state,
+            "red": red,
+            "blue": blue,
+            "gray": gray,
+            "bbox": bbox,
+        }
+        if state != "알수없음":
+            if step_idx > 0:
+                print(
+                    f">>> [방패 색상 복구] 리페인트({method}) 후 정상 판별 성공: "
+                    f"state='{state}' (red={red}, blue={blue}, gray={gray})"
+                )
+            return last_result
+
+    # 최종 실패 시 디버그용 캡처 저장 및 추가 진단 정보 첨부
+    if last_crop is not None:
+        saved = _save_debug_shield_captures(hwnd, bbox, last_crop, context_label=context_label)
+        if saved:
+            last_result["debug_capture"] = saved
+            print(f">>> [방패 색상 실패 디버그 캡처 저장] {saved} (최상단={last_topmost_info})")
+    last_result["topmost"] = last_topmost_info
+    return last_result
 
 
 def bring_window_to_front(hwnd: int) -> bool:

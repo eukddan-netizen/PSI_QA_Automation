@@ -12,8 +12,8 @@ import time
 import win32gui
 import win32con
 from typing import Any, Dict, List, Optional, Tuple
-from PIL import ImageGrab
 from pywinauto import Application
+from core.desktop_utils import analyze_shield_visual_state, ensure_window_rendered
 
 
 class InspectionResultPage:
@@ -72,6 +72,7 @@ class InspectionResultPage:
                         and len(rows) > 0
                     ):
                         time.sleep(0.3)
+                        ensure_window_rendered(self.hwnd, label="InspectionResultPage")
                         return last_stats
             except Exception:
                 pass
@@ -134,23 +135,7 @@ class InspectionResultPage:
         bot_y = max(top_y + 40, label_rect.top - 8)
         bbox = (cx - 105, top_y, cx + 105, bot_y)
 
-        crop = ImageGrab.grab(bbox=bbox).convert("RGB")
-        pixels = crop.get_flattened_data()
-
-        red = sum(1 for r, g, b in pixels if r > 150 and g < 90 and b < 90)
-        blue = sum(1 for r, g, b in pixels if b > 170 and r < 100)
-        gray = sum(1 for r, g, b in pixels if abs(r - g) < 20 and abs(g - b) < 20 and 80 < r < 230)
-
-        if red > 800 and red > blue * 2:
-            state = "위험"
-        elif blue > 800 and blue > red * 2:
-            state = "양호"
-        elif gray > 800 and red < 150 and blue < 150:
-            state = "대기"
-        else:
-            state = "알수없음"
-
-        return {"state": state, "red": red, "blue": blue, "gray": gray, "bbox": bbox}
+        return analyze_shield_visual_state(self.hwnd, bbox, context_label="result_shield")
 
     def get_all_result_rows(self) -> List[Dict[str, Any]]:
         """점검결과 테이블의 전체 행(번호, 점검 항목, 결과, 조치/상세보기 버튼 여부)을 파싱하여 반환"""
