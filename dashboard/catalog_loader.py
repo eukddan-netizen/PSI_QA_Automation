@@ -289,25 +289,72 @@ def _format_folder_title(folder: str, catalog_title: str | None) -> str:
     return folder
 
 
+_NEW_BLOCK_LINE_RE = re.compile(r"^(?:\[|[-*•=]+(?:\s|$)|\d+[.)]\s)")
+_INCOMPLETE_ENDING_RE = re.compile(
+    r"(?:->|→|[,+/(]|(?:^|\s)(?:시|후|및)|(?:에서|으로|하고|하며|하여|되어|상태에서|경우|을|를|의|와|과))$"
+)
+
+
+def _is_continuation_line(
+    prev_line: str,
+    next_line: str,
+    *,
+    first_indent: int,
+    next_indent: int,
+) -> bool:
+    """Returns True only when next_line genuinely continues a wrapped title line."""
+    if not next_line or _NEW_BLOCK_LINE_RE.match(next_line):
+        return False
+    if next_indent > first_indent:
+        return True
+    return bool(_INCOMPLETE_ENDING_RE.search(prev_line))
+
+
 def _extract_tc_and_title(func_name: str, docstring: str) -> tuple[str, str]:
     """Extracts structured TC_ID (APP-.. / SEC-..) and clean Korean title."""
     tc_id = ""
     if docstring:
-        for raw_line in docstring.strip().splitlines():
+        raw_lines = docstring.splitlines()
+        title_parts: list[str] = []
+        started = False
+        first_indent = 0
+        for raw_line in raw_lines:
             line = raw_line.strip()
-            if not line or line.startswith("-") or line.startswith("="):
+            indent = len(raw_line) - len(raw_line.lstrip())
+            if not line:
+                if started:
+                    break
                 continue
-            m = _TC_TAG_RE.match(line)
-            if m:
-                tc_id = m.group(1).strip()
-                rest = m.group(2).strip()
-                if rest:
-                    return tc_id, _trim_title(rest)
-                continue
-            # Strip legacy prefixes like [점검 01], [정상], [취약], [Row 9], [TC: ...]
-            cleaned = re.sub(r"^\[[^\]]+\]\s*", "", line).strip()
-            if cleaned:
-                return tc_id, _trim_title(cleaned)
+            if not started:
+                if line.startswith("-") or line.startswith("="):
+                    continue
+                m = _TC_TAG_RE.match(line)
+                if m:
+                    tc_id = m.group(1).strip()
+                    rest = m.group(2).strip()
+                    if rest:
+                        title_parts.append(rest)
+                        first_indent = indent
+                        started = True
+                    continue
+                # Strip legacy prefixes like [점검 01], [정상], [취약], [Row 9], [TC: ...]
+                cleaned = re.sub(r"^\[[^\]]+\]\s*", "", line).strip()
+                if cleaned:
+                    title_parts.append(cleaned)
+                    first_indent = indent
+                    started = True
+            else:
+                if not _is_continuation_line(
+                    title_parts[-1],
+                    line,
+                    first_indent=first_indent,
+                    next_indent=indent,
+                ):
+                    break
+                title_parts.append(line)
+
+        if title_parts:
+            return tc_id, _trim_title(" ".join(title_parts))
 
     # Fallback: turn test_010_중복실행_방지 -> 중복실행 방지
     readable = re.sub(r"^test_(?:\d+_)?", "", func_name).replace("_", " ").strip()

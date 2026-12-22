@@ -41,6 +41,8 @@ def test_010_디펜더_단독_실시간감시_안전검증(server_session, psi_c
 @pytest.mark.tier_b
 def test_020_디펜더_실시간감시_오프_조치_및_재점검(server_session, psi_client, state_guard):
     """
+    Defender 단독 OFF 취약 탐지, 조치('Windows 보안') 및 ON 후 안전 전환 검증
+
     [28_0002] Defender 단독 OFF -> 취약 및 'Windows Defender 실시간 감시 기능: 꺼짐'
     [28_0003] 취약 상태에서 '조치' 클릭 -> 'Windows 보안 > 홈' 화면 출력 확인
     [28_0004] Windows 보안에서 Defender ON 후 재점검 -> 안전 전환 확인

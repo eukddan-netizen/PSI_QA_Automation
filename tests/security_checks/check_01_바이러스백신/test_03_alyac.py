@@ -43,6 +43,8 @@ def test_010_알약_단독_실시간감시_안전검증(server_session, psi_clie
 @pytest.mark.tier_b
 def test_020_알약_오프_디펜더_자동복구_조치_재점검(server_session, psi_client):
     """
+    알약 OFF(Defender 자동 OFF) 취약 -> 조치 시 Defender 자동 ON 폴백 및 안전 전환 검증
+
     [28_0010] 분기 ①: Defender 자동 OFF 상태에서 알약 OFF -> 취약
     [28_0011] 조치 클릭 -> Windows 보안 > 홈 출력 & OS 폴백으로 Defender 자동 ON 확인
     [28_0012] 추가 조작 없이 재점검 -> 안전 (Defender 켜짐, 알약 꺼짐)
@@ -110,6 +112,8 @@ def test_020_알약_오프_디펜더_자동복구_조치_재점검(server_sessio
 @pytest.mark.tier_b
 def test_030_알약_오프_디펜더_수동오프_경로별_조치검증(server_session, psi_client, state_guard):
     """
+    알약 OFF + Defender 수동 OFF 취약 -> 경로 A(알약 ON)·경로 B(Defender ON) 조치 검증
+
     [28_0013] 분기 ②: Defender 수동 OFF + 알약 OFF -> 조치 클릭 시 Defender 자동 ON 안 됨 확인
     [28_0014] [경로 A] 알약 실시간 감시 ON 후 재점검 -> 안전
     [28_0015] [경로 B] Defender 수동 ON 후 재점검 -> 안전

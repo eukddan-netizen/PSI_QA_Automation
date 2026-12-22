@@ -21,6 +21,8 @@ from tests.security_checks.check_01_바이러스백신.conftest import (
 @pytest.mark.tier_b
 def test_010_서버_미설치백신_등록해제_및_점수연동(server_session, psi_client):
     """
+    서버 미존재 백신('test') 등록 취약·해제 안전 전환 및 서버 배점 점수 연동 검증
+
     [28_0027] 서버 지정 백신 'test'(미존재) 등록 -> 취약 및 지정 백신 안내 문구 확인
     [28_0028] 서버 지정 백신 해제 저장 후 클라이언트 재점검 -> 즉시 안전 전환 확인
     [28_0029] 안전/취약 상태 전환 시 서버(/pcsafeManage) 설정 배점과 상단 점수/건수 가감 일치 확인

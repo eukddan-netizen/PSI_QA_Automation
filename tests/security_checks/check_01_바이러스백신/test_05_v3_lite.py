@@ -27,6 +27,8 @@ from tests.security_checks.check_01_바이러스백신.conftest import (
 @pytest.mark.tier_b
 def test_010_V3_단독_설치_실시간감시_조치_재점검(server_session, psi_client):
     """
+    V3 단독 ON/OFF 실시간 감시 판정, 조치('Windows 보안') 및 안전 전환 검증
+
     [28_0005] V3 단독 ON (Defender OFF) -> 안전
     [28_0006] V3 단독 OFF -> 취약
     [28_0007] 조치 클릭 -> Windows 보안 > 홈 출력 (Defender 대신 V3 켜기/열기만 표시)
@@ -65,6 +67,8 @@ def test_010_V3_단독_설치_실시간감시_조치_재점검(server_session, p
 @pytest.mark.tier_b
 def test_020_서버_V3_단일지정_온오프_검증(server_session, psi_client):
     """
+    서버 'AhnLab V3 Lite' 단일 지정 상태에서 V3 ON(안전) / OFF(취약) 판정 검증
+
     [28_0022] 서버 'AhnLab V3 Lite' 단일 지정 + V3 ON  -> 안전
     [28_0023] 서버 'AhnLab V3 Lite' 단일 지정 + V3 OFF -> 취약
     """

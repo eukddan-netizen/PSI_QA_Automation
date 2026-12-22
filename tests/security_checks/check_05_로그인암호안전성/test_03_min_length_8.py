@@ -33,6 +33,8 @@ from tests.security_checks.check_05_로그인암호안전성.password_controller
 @pytest.mark.tier_b
 def test_010_최소8자정책_flagCode6_1_ON_8자안전_7자취약_8자2종취약_및_OFF원복(server_session, psi_client):
     """
+    최소 8자 정책(flagCode6:1) ON/OFF: 8자 3종 안전 vs 7자 3종·8자 2종 취약 비교
+
     [32_0018] /openDebug flagCode6열 1행(보안점검 패스워드 제한 8자리 변경) ON(백색->파란색->노란색) + 정책 동기화
     [32_0019] 8자 3종 암호(Qwe123!@): 최소 9자 정책에서는 취약, 최소 8자 정책에서는 안전 비교 확인
     [32_0020] 7자 3종 암호(Qwe12!@): 최소 8자 정책에서 1자 부족 취약 + '8자 이상' 문구 확인
@@ -117,6 +119,8 @@ def test_010_최소8자정책_flagCode6_1_ON_8자안전_7자취약_8자2종취�
 @pytest.mark.tier_b
 def test_020_최소8자정책_7자취약_조치창_8자변경_안전전환(server_session, psi_client):
     """
+    최소 8자 정책 ON + 7자 취약 -> 제품 암호 변경 창 차단·8자 변경·안전 전환 및 원복
+
     [32_0020_조치] /openDebug flagCode6열 1행(최소 8자 정책) ON + 7자 취약 상태에서
                    '조치'(제품 암호 변경 창) 실행 ->
                    1) 7자 3종 및 8자 2종 입력 시 '변경' 버튼 비활성화(차단) 확인

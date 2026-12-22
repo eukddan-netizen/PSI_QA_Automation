@@ -28,6 +28,8 @@ from tests.security_checks.check_04_한글보안패치.hwp_controller import (
 @pytest.mark.tier_b
 def test_010_한글2024_설치직후_취약탐지_및_감점_점수연동(server_session, psi_client):
     """
+    한글 2024 구버전 설치 직후 취약 탐지, '조치' 버튼 노출 및 배점 감점 검증
+
     [31_0002] HWP2024_NH 설치 직후(업데이트 필요 상태) 점검 -> 취약, 업데이트 가능 문구·버전, '조치' 버튼 노출
     [31_0003] 미설치(안전) -> 한글 2024 구버전(취약) 전환 시 취약 건수 +1 및 서버 4번 배점만큼 감점 일치 확인
     """

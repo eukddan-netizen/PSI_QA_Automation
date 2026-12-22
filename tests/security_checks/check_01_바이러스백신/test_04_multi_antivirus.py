@@ -26,6 +26,8 @@ from tests.security_checks.check_01_바이러스백신.conftest import (
 @pytest.mark.tier_b
 def test_010_복수백신_V3_알약_상태조합_및_조치검증(server_session, psi_client):
     """
+    복수 백신(V3+알약) 4가지 ON/OFF 조합 판정 및 취약 상태 조치·안전 전환 검증
+
     [28_0016] (V3 ON,  알약 ON)  -> 안전
     [28_0017] (V3 ON,  알약 OFF) -> 안전 (대칭 조합 보완)
     [28_0018] (V3 OFF, 알약 ON)  -> 안전

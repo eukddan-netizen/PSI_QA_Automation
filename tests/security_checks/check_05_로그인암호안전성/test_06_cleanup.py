@@ -24,6 +24,8 @@ from tests.security_checks.check_05_로그인암호안전성.password_controller
 @pytest.mark.tier_b
 def test_010_종료시_기본암호_47tfhn_원복_및_서버옵션_정상인증_검증(server_session, psi_client):
     """
+    종료 원복: 기본 암호(47tfhn) 및 /openDebug 4종 복구 후 정상 인증·점검 검증
+
     [32_0038] 테스트 종료 시 현재 테스트 계정 비밀번호를 기본 테스트 암호(47tfhn)로 원복하고,
               /openDebug 옵션 4종을 초기 상태로 복구한 뒤 기본 암호(47tfhn)로 정상 인증·점검되는지 검증
     """
