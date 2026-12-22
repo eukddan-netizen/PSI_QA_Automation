@@ -62,21 +62,30 @@ class AdminOpenDebugPage(AdminBasePage):
     FLAG_PW_WIN_LOGIN_ACTION_CODE = "67108864"
     FLAG_PW_WIN_LOGIN_ACTION_COL_IDX = COL_FLAG_CODE3
 
+    # 6번 점검(로그인 암호 분기별 변경) 관련 배포서버 옵션
+    # - flagCode5(col 6) 8388608: 보안점검 패스워드 변경주기 반기로 변경 (OFF=90일/3개월, ON=180일/6개월)
+    FLAG_PW_CYCLE_HALF_YEAR_CODE = "8388608"
+    FLAG_PW_CYCLE_HALF_YEAR_COL_IDX = COL_FLAG_CODE5
+
     def __init__(self, page: Page):
         super().__init__(page)
 
-    def goto_open_debug(self, debug_password: str = DEFAULT_DEBUG_PASSWORD, timeout: float = 30.0) -> None:
+    def goto_open_debug(self, debug_password: str = DEFAULT_DEBUG_PASSWORD, timeout: float = 40.0) -> None:
         """
         /openDebug 페이지로 이동하여 비밀번호 게이트(itstation)를 통과하고
         상단 '배포서버 옵션 관리' 탭이 노출될 때까지 대기합니다.
-        로그인 직후 SPA가 /index 등으로 비동기 리다이렉트하는 경우 자동으로 /openDebug로 재이동합니다.
+        - 로그인 직후 SPA가 /index 등으로 비동기 리다이렉트하는 경우 자동으로 /openDebug로 재이동합니다.
+        - 장시간 실행으로 관리자 세션이 만료되어 /openDebug 로그인 후 /index로 튕기거나
+          세션 만료 모달/로그인 화면이 노출되면 자동으로 관리자 재로그인(self.login) 후 재진입합니다.
         """
         self.bring_to_front()
         tab_btn = self.page.get_by_role("button", name="배포서버 옵션 관리", exact=True).first
         deadline = time.time() + timeout
-        did_admin_login = False
+        admin_relogins = 0
+        debug_login_attempts = 0
         last_goto_ts = 0.0
         last_debug_login_ts = 0.0
+        auth_modal_keywords = ("세션", "만료", "인증", "권한", "다시 로그인")
 
         while time.time() < deadline:
             cur_url = self.page.url or ""
@@ -89,47 +98,93 @@ class AdminOpenDebugPage(AdminBasePage):
             except Exception:
                 pass
 
-            # 2) 로그인 직후 /index 등으로 리다이렉트됐거나 아직 /openDebug가 아니면 재이동
+            # 2) 세션 만료/인증 필요 알림 모달이 뜬 경우 '확인' 클릭
+            try:
+                found_modal = self._find_visible_modal_and_button("확인")
+                if found_modal is not None:
+                    _, _, modal_text = found_modal
+                    if any(k in modal_text for k in auth_modal_keywords):
+                        print(f">>> [관리자 웹 /openDebug] 세션/인증 알림 모달 감지 -> 확인 클릭: {modal_text!r}")
+                        self._click_modal_button("확인", timeout=3.0)
+                        continue
+            except Exception:
+                pass
+
+            # 3) 관리자 세션 만료로 기본 로그인 화면(id+pw 입력)으로 튕긴 경우 (URL 무관하게 우선 감지)
+            try:
+                id_input = self.page.locator("input[type='text']").first
+                pw_input = self.page.locator("input[type='password']").first
+                if (
+                    admin_relogins < 2
+                    and id_input.count() > 0
+                    and id_input.is_visible()
+                    and pw_input.count() > 0
+                    and pw_input.is_visible()
+                ):
+                    admin_relogins += 1
+                    debug_login_attempts = 0
+                    print(
+                        f">>> [관리자 웹] /openDebug 진입 전 관리자 세션 재로그인 수행 "
+                        f"(url={cur_url!r}, {admin_relogins}/2)"
+                    )
+                    self.login()
+                    self.page.wait_for_timeout(1000)
+                    self.page.goto(self.OPEN_DEBUG_URL, wait_until="domcontentloaded", timeout=15000)
+                    last_goto_ts = time.time()
+                    deadline = max(deadline, time.time() + 25.0)
+                    continue
+            except Exception:
+                pass
+
+            # 4) 아직 /openDebug가 아니면 이동 (단, 이미 로그인된 /index에서 튕겼더라도 무조건 self.login() 호출하지 않음)
             if "/openDebug" not in cur_url:
+                if debug_login_attempts >= 2 and admin_relogins < 1:
+                    # 정말 세션이 끊겼는지 루트 페이지에서 로그인 폼 노출 여부 확인 후 필요 시에만 재로그인
+                    admin_relogins += 1
+                    debug_login_attempts = 0
+                    try:
+                        self.page.goto(self.LOGIN_URL, wait_until="domcontentloaded", timeout=15000)
+                        self.page.wait_for_timeout(1200)
+                        id_in = self.page.locator("input[type='text']").first
+                        pw_in = self.page.locator("input[type='password']").first
+                        if id_in.count() > 0 and id_in.is_visible() and pw_in.count() > 0 and pw_in.is_visible():
+                            print(">>> [관리자 웹] /openDebug 반복 이탈 후 로그인 화면 확인 -> 관리자 재로그인 수행")
+                            self.login()
+                            self.page.wait_for_timeout(1200)
+                    except Exception as exc:
+                        print(f">>> [관리자 웹] 재로그인 확인 중 예외 무시: {exc}")
+
                 if time.time() - last_goto_ts >= 1.5:
                     print(f">>> [관리자 웹] {self.OPEN_DEBUG_URL} 이동 중... (현재 URL={cur_url!r})")
-                    self.page.goto(self.OPEN_DEBUG_URL, wait_until="domcontentloaded", timeout=15000)
+                    try:
+                        self.page.goto(self.OPEN_DEBUG_URL, wait_until="domcontentloaded", timeout=20000)
+                    except Exception as exc:
+                        print(f">>> [관리자 웹] /openDebug 이동 중 일시 오류(재시도): {exc}")
+                    try:
+                        self.page.wait_for_load_state("networkidle", timeout=5000)
+                    except Exception:
+                        pass
                     last_goto_ts = time.time()
                     self.page.wait_for_timeout(600)
                 else:
                     self.page.wait_for_timeout(200)
                 continue
 
-            # 3) 관리자 세션 만료로 기본 로그인 화면(id+pw 입력)으로 튕긴 경우 재로그인
-            try:
-                id_input = self.page.locator("input[type='text']").first
-                pw_input = self.page.locator("input[type='password']").first
-                if (
-                    not did_admin_login
-                    and id_input.count() > 0
-                    and id_input.is_visible()
-                    and pw_input.count() > 0
-                    and pw_input.is_visible()
-                ):
-                    did_admin_login = True
-                    print(">>> [관리자 웹] /openDebug 진입 전 관리자 세션 재로그인 수행")
-                    self.login()
-                    self.page.wait_for_timeout(1000)
-                    self.page.goto(self.OPEN_DEBUG_URL, wait_until="domcontentloaded", timeout=15000)
-                    last_goto_ts = time.time()
-                    continue
-            except Exception:
-                pass
-
-            # 4) /openDebug 비밀번호 게이트(#loginPassword) 처리
+            # 5) /openDebug 비밀번호 게이트(#loginPassword) 처리
             try:
                 debug_pw = self.page.locator("#loginPassword, input[type='password']").first
                 if debug_pw.count() > 0 and debug_pw.is_visible():
                     body_txt = (self.page.locator("body").inner_text() or "").strip()
                     if "디버그 모드" in body_txt and (time.time() - last_debug_login_ts >= 2.5):
+                        # loginSync.dx / loginProjectInfo.ax 비동기 초기화 완료 대기 후 입력
+                        try:
+                            self.page.wait_for_load_state("networkidle", timeout=4000)
+                        except Exception:
+                            pass
                         last_debug_login_ts = time.time()
-                        print(">>> [관리자 웹] /openDebug 디버그 비밀번호 입력 및 로그인...")
-                        self.page.wait_for_timeout(300)
+                        debug_login_attempts += 1
+                        print(f">>> [관리자 웹] /openDebug 디버그 비밀번호 입력 및 로그인... ({debug_login_attempts}회)")
+                        self.page.wait_for_timeout(400)
                         debug_pw.click()
                         debug_pw.fill(debug_password)
                         if debug_pw.input_value() != debug_password:
@@ -139,7 +194,7 @@ class AdminOpenDebugPage(AdminBasePage):
                             login_btn.click()
                         else:
                             debug_pw.press("Enter")
-                        self.page.wait_for_timeout(800)
+                        self.page.wait_for_timeout(1200)
                         self.wait_for_loading_clear(timeout=10.0)
                         continue
             except Exception:
